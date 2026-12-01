@@ -127,8 +127,6 @@ jobs:
     environment:
       name: pypi
       url: https://pypi.org/p/${{ needs.check-release.outputs.project }}
-    permissions:
-      id-token: write
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -138,6 +136,7 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: release/dist
+          password: ${{ secrets.PYPI_API_TOKEN }}
 
   verify:
     needs: [check-release, build-distributions, publish]
