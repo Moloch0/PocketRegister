@@ -3,5 +3,5 @@ __pycache__/
 *.so
 *.egg-info/
 
-# Ignore every file or directory whose name starts with b or d.
-[bd]*
+# Ignore top-level files or directories whose names start with b or d.
+/[bd]*
