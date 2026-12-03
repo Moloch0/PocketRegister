@@ -17,9 +17,6 @@ struct AssignmentRowMinimum {
 class LinearAssignment {
 public:
     std::vector<std::size_t> solve(
-        const CostBuffer& costs, std::size_t count,
-        bool reuse_column_potentials = false);
-    std::vector<std::size_t> solve(
         const CostBuffer& costs, std::size_t row_count,
         std::size_t column_count,
         bool reuse_column_potentials = false);
@@ -27,14 +24,6 @@ public:
         const CostBuffer& costs, std::size_t row_count,
         std::size_t column_count, std::size_t matched_count,
         bool reuse_column_potentials = false);
-    std::vector<std::size_t> solve(
-        const CostBuffer& costs, std::size_t count,
-        bool reuse_column_potentials,
-        std::span<const AssignmentRowMinimum> row_minima);
-    std::vector<std::size_t> solve(
-        const CostBuffer& costs, std::size_t row_count,
-        std::size_t column_count, bool reuse_column_potentials,
-        std::span<const AssignmentRowMinimum> row_minima);
     std::vector<std::size_t> solve(
         const CostBuffer& costs, std::size_t row_count,
         std::size_t column_count, std::size_t matched_count,

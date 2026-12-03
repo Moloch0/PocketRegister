@@ -9,34 +9,45 @@ python -m pip install pocketregister
 ```
 
 ```python
-from pocketregister import search, search_pairs
+from pocketregister import (
+    Alignment,
+    AlignmentResult,
+    PairAlignmentResult,
+    align,
+    align_pairs,
+)
 ```
 
 ## One pair
 
 ```python
-result = search(source, target, objective="rmsd")
-partial = search(source, target, objective="rmsd", coverage=0.8)
-tm = search(source, target, objective="tm", d0=0.5)
+result = align(source, target, objective="rmsd")
+partial = align(source, target, objective="rmsd", coverage=0.8)
+tm = align(source, target, objective="tm", d0=0.5)
 ```
 
 `source` and `target` have shape `(N, 3)` and may have different point
-counts. `coverage=None` matches every point in the smaller cloud. Explicit
+counts. Coordinates are converted to C-contiguous `float32`; fitting,
+transforms, and final scores use `float64`. `coverage=None` matches every
+point in the smaller cloud. Explicit
 coverage selects exactly
 `ceil(coverage * max(len(source), len(target)))` pairs and must be feasible for
 the smaller cloud. The returned assignment is indexed by the original source;
 unmatched source entries are `-1`.
 
-The best alignment is available as:
+The result and alignment records are public API types:
 
 ```python
-alignment = result.best
-alignment.rmsd
-alignment.tm_score
-alignment.loss
+result.rmsd
+result.tm_score
+result.loss
+result.matched_count
+result.elapsed_ns
+
+alignment = result.alignment
 alignment.assignment
-alignment.transform.rotation
-alignment.transform.translation
+alignment.rotation
+alignment.translation
 ```
 
 The transform convention is:
@@ -45,15 +56,16 @@ The transform convention is:
 aligned_source = source @ rotation.T + translation
 ```
 
-RMSD-specific controls are `relaxation`, `beam_size`, `profile_seed`,
-`pca_seeds`, and `cross_seed_beam_size`. TM-specific controls are `d0`,
-`tm_iterations`, and `tolerance`. Parameters belonging to the other objective
-are rejected rather than ignored.
+RMSD-specific controls are `relaxation`, `beam_size`, `profile_seed`, and
+`pca_seeds`. Cross-seed retention is an internal strategy rather than public
+API. TM-specific controls are `d0`, `tm_iterations`, and `tolerance`.
+Non-default values belonging to the other objective are rejected rather than
+ignored.
 
 ## Indexed pairs
 
 ```python
-scores = search_pairs(
+scores = align_pairs(
     coordinates,
     offsets,
     pairs,
@@ -70,15 +82,54 @@ coordinates[offsets[i]:offsets[i + 1]]  # node i
 pairs[j] = (source_node, target_node)     # requested pair j
 ```
 
-`search_pairs` shares the same objective, coverage, and algorithm parameters
-as `search`. It returns NumPy arrays in input-pair order, including `rmsd`,
-`tm_score`, `loss`, `elapsed_ns`, `matched_count`, `steps`, and
-`unique_assignments`. RMSD workloads use the native batch kernel whenever it
-can preserve the exact single-pair semantics.
+`align_pairs` shares the same objective, coverage, and algorithm parameters
+as `align`. It returns a `PairAlignmentResult` whose NumPy arrays follow input
+pair order: `rmsd`, `tm_score`, `loss`, `elapsed_ns`, `matched_count`, `steps`,
+and `unique_assignments`. `preparation_elapsed_ns` reports the shared node
+feature preparation wall time; each `elapsed_ns` entry covers only the prepared
+pair alignment. Every objective and parameter combination executes inside the
+native batch kernel. Per-node centering, coordinate axes, PCA frames, and
+optional profile features are prepared once and reused by every requested pair
+that references that node. Centered coordinates, coordinate axes, and profile
+features are stored as `float32`; numerically sensitive fitting and scoring
+remain `float64`. `num_threads` defaults to `8`; `-1` uses all available
+OpenMP threads, `0` uses one thread, and a positive value sets an explicit
+upper bound. The actual count is also limited by OpenMP availability and the
+number of pairs.
 
-The historical `pocketclust.posematch` path re-exports the same two entry
-points. Development-only algorithm notes and benchmark artifacts are not part
-of the release repository or distributions.
+Complete alignments are optional so score-only workloads do not allocate
+batch transform and assignment outputs:
+
+```python
+aligned = align_pairs(
+    coordinates,
+    offsets,
+    pairs,
+    objective="rmsd",
+    return_alignment=True,
+)
+
+rotation_i = aligned.rotation[i]
+translation_i = aligned.translation[i]
+assignment_i = aligned.assignment[
+    aligned.assignment_offsets[i]:aligned.assignment_offsets[i + 1]
+]
+```
+
+Development-only algorithm notes and raw benchmark artifacts are not part of
+the release repository or distributions. The reproducible formal publish
+benchmark is retained under `benchmarks/publish/`.
+
+## Versioning
+
+PocketRegister uses Calendar Versioning in the PEP 440-compatible form
+`YYYY.MM.DD[.N]`. The first release on a date uses `YYYY.MM.DD`; additional
+releases on the same date append an incrementing fourth component, such as
+`2026.12.3.1`.
+
+The package release version is independent of `NATIVE_API_VERSION`. The native
+API number changes only when the compiled extension interface becomes
+incompatible; it does not change for every calendar release.
 
 ## Build
 

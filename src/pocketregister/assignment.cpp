@@ -367,11 +367,6 @@ LinearAssignment::Index LinearAssignment::next_settled_epoch() {
 }
 
 std::vector<std::size_t> LinearAssignment::solve(
-    const CostBuffer& costs, std::size_t count, bool reuse_column_potentials) {
-    return solve(costs, count, count, count, reuse_column_potentials);
-}
-
-std::vector<std::size_t> LinearAssignment::solve(
     const CostBuffer& costs, std::size_t row_count,
     std::size_t column_count, bool reuse_column_potentials) {
     return solve(
@@ -386,31 +381,6 @@ std::vector<std::size_t> LinearAssignment::solve(
     return solve_impl<false>(
         costs, row_count, column_count, matched_count,
         reuse_column_potentials, {});
-}
-
-std::vector<std::size_t> LinearAssignment::solve(
-    const CostBuffer& costs, std::size_t count,
-    bool reuse_column_potentials,
-    std::span<const AssignmentRowMinimum> row_minima) {
-    return solve(
-        costs, count, count, count, reuse_column_potentials, row_minima);
-}
-
-std::vector<std::size_t> LinearAssignment::solve(
-    const CostBuffer& costs, std::size_t row_count,
-    std::size_t column_count, bool reuse_column_potentials,
-    std::span<const AssignmentRowMinimum> row_minima) {
-    if (row_minima.empty()) {
-        return solve(
-            costs, row_count, column_count, reuse_column_potentials);
-    }
-    if (row_minima.size() != row_count) {
-        throw std::invalid_argument(
-            "alignment row minima have inconsistent dimensions");
-    }
-    return solve_impl<true>(
-        costs, row_count, column_count, row_count,
-        reuse_column_potentials, {}, row_minima);
 }
 
 std::vector<std::size_t> LinearAssignment::solve(

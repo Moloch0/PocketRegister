@@ -4,6 +4,6 @@
 
 namespace pocketregister_native {
 
-void bind_batch(pybind11::module_& alignment);
+void bind_batch(pybind11::module_& module);
 
 }  // namespace pocketregister_native

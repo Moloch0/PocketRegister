@@ -1,7 +1,6 @@
 #pragma once
 
 #include "alignment.hpp"
-#include "alignment_search.hpp"
 
 #include <array>
 #include <bit>
@@ -13,13 +12,15 @@
 
 namespace pocketregister_native::detail {
 
-using SearchClock = std::chrono::steady_clock;
+using AlignmentClock = std::chrono::steady_clock;
 
-inline std::int64_t search_ns(SearchClock::time_point start) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(SearchClock::now() - start).count();
+inline std::int64_t alignment_ns(AlignmentClock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(AlignmentClock::now() - start).count();
 }
 
-inline void accumulate_cross(Mat3& cross, const Vec3& x, const Vec3& y, double mass) {
+template <typename XPoint, typename YPoint>
+inline void accumulate_cross(
+    Mat3& cross, const XPoint& x, const YPoint& y, double mass) {
     for (std::size_t i = 0; i < 3; ++i) {
         const double weighted_x = mass * x[i];
         for (std::size_t j = 0; j < 3; ++j) {
@@ -65,32 +66,6 @@ inline std::optional<PCAFrames> ordered_pca_frames(
         return PCAFrames{*source.pca_axes, *target.pca_axes};
     }
     return ordered_pca_frames(source.points, target.points);
-}
-
-inline std::optional<std::array<Mat3, 4>> proper_sign_pca_rotations(
-    const Cloud& source, const Cloud& target) {
-    const auto frames = ordered_pca_frames(source, target);
-    if (!frames) {
-        return std::nullopt;
-    }
-    std::array<Mat3, 4> rotations;
-    for (int signs = 0; signs < 4; ++signs) {
-        const int s0 = signs & 1 ? -1 : 1;
-        const int s1 = signs & 2 ? -1 : 1;
-        const std::array<int, 3> sign{s0, s1, s0 * s1};
-        Mat3 rotation{};
-        for (int row = 0; row < 3; ++row) {
-            for (int col = 0; col < 3; ++col) {
-                for (int axis = 0; axis < 3; ++axis) {
-                    rotation[row][col] += sign[axis] *
-                        frames->target[row][axis] *
-                        frames->source[col][axis];
-                }
-            }
-        }
-        rotations[signs] = rotation;
-    }
-    return rotations;
 }
 
 inline std::optional<std::array<Mat3, 4>> proper_sign_pca_rotations(
@@ -155,33 +130,26 @@ struct TransformHash {
     }
 };
 
-template <>
-struct TransformHash<Mat3> {
-    std::size_t operator()(const Mat3& rotation) const {
-        return static_cast<std::size_t>(transform_key(rotation));
-    }
-};
-
-struct SearchProblem {
+struct AlignmentProblem {
     PreparedCloud source;
     PreparedCloud target;
 };
 
-inline SearchProblem prepare_search_problem(
-    const double* source, std::size_t source_count,
-    const double* target, std::size_t target_count) {
+inline AlignmentProblem prepare_alignment_problem(
+    const float* source, std::size_t source_count,
+    const float* target, std::size_t target_count) {
     if (source_count == 0 || target_count == 0) {
         throw std::invalid_argument("alignment requires at least one point in each cloud");
     }
     if (source_count > target_count) {
         throw std::invalid_argument(
-            "alignment search requires source count not to exceed target count");
+            "alignment requires source count not to exceed target count");
     }
     if (target_count > std::vector<double>().max_size() / source_count) {
         throw std::length_error("alignment point count is too large for dense matching");
     }
     const bool build_target_axes = source_count > 1 && target_count > 1;
-    SearchProblem problem{
+    AlignmentProblem problem{
         center(source, source_count),
         center(target, target_count, build_target_axes)};
     return problem;

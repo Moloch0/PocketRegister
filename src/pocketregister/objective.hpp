@@ -42,11 +42,6 @@ public:
         return lesser / (1 + lesser / greater);
     }
 
-    inline double weight(double squared_distance) const {
-        const double value = is_rmsd() ? 1 : score(squared_distance);
-        return value * value;
-    }
-
 private:
     explicit constexpr Loss(double scale_squared)
         : scale_squared_(scale_squared) {}

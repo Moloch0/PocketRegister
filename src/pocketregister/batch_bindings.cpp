@@ -1,7 +1,11 @@
-#include "alignment.hpp"
 #include "batch_bindings.hpp"
 #include "binding_support.hpp"
-#include "rmsd_search.hpp"
+#include "cloud.hpp"
+#include "rmsd_alignment.hpp"
+#include "tm_alignment.hpp"
+
+#include <pybind11/numpy.h>
+#include <pybind11/pybind11.h>
 
 #include <algorithm>
 #include <chrono>
@@ -24,81 +28,84 @@ namespace {
 
 using binding_detail::CArray;
 using binding_detail::Coordinates;
+using binding_detail::AlignmentConfig;
 
-struct BatchScores {
-    BatchScores(py::ssize_t count, bool tm_objective)
-        : rmsd(count), loss(count), tm(tm_objective ? count : 0), sinkhorn_iterations(count),
-          budget_stages(count), numerical_failure_stages(count), has_tm_score(tm_objective),
-          rmsd_data(rmsd.mutable_data()), loss_data(loss.mutable_data()),
-          tm_data(tm_objective ? tm.mutable_data() : nullptr),
-          sinkhorn_data(sinkhorn_iterations.mutable_data()),
-          budget_data(budget_stages.mutable_data()),
-          failure_data(numerical_failure_stages.mutable_data()) {}
-
-    void store(py::ssize_t index, const Alignment& result) {
-        rmsd_data[index] = result.rmsd;
-        loss_data[index] = result.loss;
-        if (tm_data) tm_data[index] = *result.tm_score;
-        sinkhorn_data[index] = 0;
-        budget_data[index] = 0;
-        failure_data[index] = 0;
-        for (const TransportStage& stage : result.transport_stages) {
-            sinkhorn_data[index] += stage.sinkhorn_iterations;
-            budget_data[index] += stage.stop == StopReason::budget;
-            failure_data[index] += stage.stop == StopReason::numerical_failure;
-        }
-    }
-
-    py::dict as_dict() {
-        py::dict result;
-        result["rmsd"] = std::move(rmsd);
-        result["loss"] = std::move(loss);
-        result["tm_score"] = has_tm_score ? py::object(std::move(tm)) : py::object(py::none());
-        result["sinkhorn_iterations"] = std::move(sinkhorn_iterations);
-        result["budget_stages"] = std::move(budget_stages);
-        result["numerical_failure_stages"] = std::move(numerical_failure_stages);
-        return result;
-    }
-
-    py::array_t<double> rmsd, loss, tm;
-    py::array_t<std::uint64_t> sinkhorn_iterations;
-    py::array_t<std::uint8_t> budget_stages, numerical_failure_stages;
-    bool has_tm_score;
-    double* rmsd_data;
-    double* loss_data;
-    double* tm_data;
-    std::uint64_t* sinkhorn_data;
-    std::uint8_t* budget_data;
-    std::uint8_t* failure_data;
+struct PairSpec {
+    std::int64_t left = 0;
+    std::int64_t right = 0;
+    std::size_t source_count = 0;
+    std::size_t target_count = 0;
+    std::size_t matched_count = 0;
+    bool swapped = false;
+    std::uint32_t relaxation_mask = 0;
 };
 
-py::object score_transport_pairs(
-    const Coordinates& coordinates, const CArray<std::int64_t>& offsets,
-    const CArray<std::int64_t>& pairs, const py::dict& objective_values,
-    const py::dict& initialization_values, const py::dict& option_values,
-    int num_threads, bool rmsd_tm) {
+struct PairResult {
+    double rmsd = 0;
+    std::optional<double> tm_score;
+    double loss = 0;
+    std::uint32_t matched_count = 0;
+    std::int64_t elapsed_ns = 0;
+    std::size_t steps = 0;
+    std::size_t unique_assignments = 0;
+    std::optional<Alignment> alignment;
+};
+
+int thread_count(int requested, py::ssize_t pair_count) {
+    if (requested < -1) {
+        throw std::invalid_argument("num_threads must be -1, 0, or positive");
+    }
+#ifdef _OPENMP
+    const int available = std::max(omp_get_max_threads(), 1);
+    const int selected = requested == -1
+        ? available
+        : requested == 0 ? 1 : std::min(requested, available);
+    return static_cast<int>(std::clamp<py::ssize_t>(
+        pair_count, 1, std::max(selected, 1)));
+#else
+    static_cast<void>(pair_count);
+    return 1;
+#endif
+}
+
+py::dict align_pairs(
+    const Coordinates& coordinates,
+    const CArray<std::int64_t>& offsets,
+    const CArray<std::int64_t>& pairs,
+    const py::dict& option_values,
+    int num_threads,
+    bool return_alignment) {
     if (coordinates.ndim() != 2 || coordinates.shape(1) != 3) {
-        throw std::invalid_argument("coordinates must have shape (total_points, 3)");
-    }
-    if (offsets.ndim() != 1 || offsets.size() == 0 ||
-        pairs.ndim() != 2 || pairs.shape(1) != 2) {
         throw std::invalid_argument(
-            "offsets must have shape (nodes + 1,) and pairs must have shape (B, 2)");
+            "coordinates must have shape (total_points, 3)");
     }
-    if (num_threads < 0) {
-        throw std::invalid_argument("num_threads must be nonnegative");
+    if (offsets.ndim() != 1 || offsets.size() == 0) {
+        throw std::invalid_argument(
+            "offsets must have shape (nodes + 1,)");
     }
-    const Objective objective = binding_detail::read_objective(objective_values);
-    const Initialization initialization =
-        binding_detail::read_initialization(initialization_values);
-    const TransportOptions options = binding_detail::read_transport_options(option_values);
+    if (pairs.ndim() != 2 || pairs.shape(1) != 2) {
+        throw std::invalid_argument(
+            "pairs must have shape (pair_count, 2)");
+    }
+
+    const AlignmentConfig config =
+        binding_detail::read_alignment_config(option_values);
     const auto node_count = offsets.size() - 1;
     const auto pair_count = pairs.shape(0);
+    const int threads = thread_count(num_threads, pair_count);
     const auto* boundaries = offsets.data();
     const auto* indices = pairs.data();
     const auto* points = coordinates.data();
-    if (boundaries[0] != 0 || boundaries[node_count] != coordinates.shape(0)) {
-        throw std::invalid_argument("offsets must span the coordinate array");
+    for (py::ssize_t index = 0; index < coordinates.size(); ++index) {
+        if (!std::isfinite(points[index])) {
+            throw std::invalid_argument(
+                "alignment coordinates must be finite");
+        }
+    }
+    if (boundaries[0] != 0 ||
+        boundaries[node_count] != coordinates.shape(0)) {
+        throw std::invalid_argument(
+            "offsets must span the coordinate array");
     }
     for (py::ssize_t node = 0; node < node_count; ++node) {
         if (boundaries[node + 1] <= boundaries[node]) {
@@ -106,338 +113,256 @@ py::object score_transport_pairs(
                 "offsets must describe nonempty nodes in increasing order");
         }
     }
-    std::vector<unsigned char> used_nodes(node_count);
-    for (py::ssize_t index = 0; index < pair_count; ++index) {
-        const auto left = indices[2 * index];
-        const auto right = indices[2 * index + 1];
-        if (left < 0 || right < 0 || left >= node_count || right >= node_count) {
-            throw std::invalid_argument(
-                "out-of-range node index at alignment pair " + std::to_string(index));
-        }
-        if (boundaries[left + 1] - boundaries[left] !=
-            boundaries[right + 1] - boundaries[right]) {
-            throw std::invalid_argument(
-                "unequal point counts at alignment pair " + std::to_string(index));
-        }
-        used_nodes[left] = used_nodes[right] = 1;
-    }
-    detail::validate_transport(objective, initialization, options);
 
-    const bool is_tm = objective.kind == ObjectiveKind::tm;
-    if (rmsd_tm && !is_tm) {
-        throw std::invalid_argument("RMSD/TM pair alignment requires a TM objective");
+    const std::size_t cross_seed =
+        config.objective == ObjectiveKind::rmsd
+        ? binding_detail::cross_seed_beam_size(config) : 1;
+    std::vector<unsigned char> used_nodes(node_count);
+    std::vector<PairSpec> specs(static_cast<std::size_t>(pair_count));
+    for (py::ssize_t index = 0; index < pair_count; ++index) {
+        PairSpec& spec = specs[static_cast<std::size_t>(index)];
+        spec.left = indices[2 * index];
+        spec.right = indices[2 * index + 1];
+        if (spec.left < 0 || spec.right < 0 ||
+            spec.left >= node_count || spec.right >= node_count) {
+            throw std::invalid_argument(
+                "pairs contains an out-of-range node index at pair " +
+                std::to_string(index));
+        }
+        spec.source_count = static_cast<std::size_t>(
+            boundaries[spec.left + 1] - boundaries[spec.left]);
+        spec.target_count = static_cast<std::size_t>(
+            boundaries[spec.right + 1] - boundaries[spec.right]);
+        spec.matched_count = binding_detail::coverage_count(
+            config, spec.source_count, spec.target_count,
+            "pair " + std::to_string(index));
+        spec.swapped = spec.source_count > spec.target_count;
+        if (config.objective == ObjectiveKind::rmsd) {
+            spec.relaxation_mask = binding_detail::relaxation_mask(
+                config,
+                std::min(spec.source_count, spec.target_count),
+                std::max(spec.source_count, spec.target_count),
+                spec.matched_count);
+        }
+        used_nodes[static_cast<std::size_t>(spec.left)] = 1;
+        used_nodes[static_cast<std::size_t>(spec.right)] = 1;
     }
-    BatchScores scores(pair_count, is_tm);
-    std::optional<BatchScores> rmsd_scores;
-    if (rmsd_tm) rmsd_scores.emplace(pair_count, false);
-    std::vector<std::exception_ptr> errors(pair_count);
-#ifdef _OPENMP
-    const int available = omp_get_max_threads();
-    const int requested = num_threads == 0 ? available : std::min(num_threads, available);
-    const auto threads = static_cast<int>(
-        std::clamp<py::ssize_t>(pair_count, 1, requested));
-#endif
+
+    Objective tm_objective;
+    tm_objective.kind = ObjectiveKind::tm;
+    tm_objective.d0 = config.d0;
+    AlignmentOptions tm_options;
+    tm_options.tm_mm_iterations = config.tm_iterations;
+    tm_options.mm_tolerance = config.tolerance;
+
+    std::vector<PairResult> results(static_cast<std::size_t>(pair_count));
+    std::vector<std::exception_ptr> errors(static_cast<std::size_t>(pair_count));
+    std::int64_t preparation_elapsed_ns = 0;
     {
         py::gil_scoped_release release;
-        std::vector<detail::PreparedCloud> prepared(node_count);
-        std::vector<std::exception_ptr> preparation_errors(node_count);
+        std::vector<detail::PreparedCloud> prepared;
+        std::vector<std::exception_ptr> preparation_errors;
+        prepared.resize(static_cast<std::size_t>(node_count));
+        preparation_errors.resize(static_cast<std::size_t>(node_count));
+        const auto preparation_start = std::chrono::steady_clock::now();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 8) num_threads(threads) if(threads > 1)
 #endif
         for (py::ssize_t node = 0; node < node_count; ++node) {
-            if (!used_nodes[node]) continue;
+            if (!used_nodes[static_cast<std::size_t>(node)]) {
+                continue;
+            }
             try {
-                const auto size = static_cast<std::size_t>(
+                const auto count = static_cast<std::size_t>(
                     boundaries[node + 1] - boundaries[node]);
-                prepared[node] = detail::prepare_cloud(
-                    points + 3 * boundaries[node], size, initialization);
-            } catch (...) {
-                preparation_errors[node] = std::current_exception();
-            }
-        }
-#ifdef _OPENMP
-#pragma omp parallel num_threads(threads) if(threads > 1)
-#endif
-        {
-            MatchWorkspace workspace;
-#ifdef _OPENMP
-#pragma omp for schedule(dynamic, 8)
-#endif
-            for (py::ssize_t index = 0; index < pair_count; ++index) {
-                try {
-                    const auto left = indices[2 * index];
-                    const auto right = indices[2 * index + 1];
-                    if (preparation_errors[left]) {
-                        std::rethrow_exception(preparation_errors[left]);
-                    }
-                    if (preparation_errors[right]) {
-                        std::rethrow_exception(preparation_errors[right]);
-                    }
-                    if (rmsd_scores) {
-                        const auto [rmsd, tm] = detail::align_prepared_transport_rmsd_tm(
-                            prepared[left], prepared[right], objective,
-                            initialization, options, workspace);
-                        rmsd_scores->store(index, rmsd);
-                        scores.store(index, tm);
-                    } else {
-                        scores.store(index, detail::align_prepared_transport(
-                            prepared[left], prepared[right], objective,
-                            initialization, options, workspace));
-                    }
-                } catch (...) {
-                    errors[index] = std::current_exception();
+                auto& cloud = prepared[static_cast<std::size_t>(node)];
+                cloud = detail::center(
+                    points + 3 * boundaries[node], count, true);
+                detail::prepare_pca_axes(cloud);
+                if (config.objective == ObjectiveKind::rmsd &&
+                    config.profile_seed && count > 1) {
+                    cloud.distance_profiles =
+                        detail::distance_profiles(cloud);
                 }
+            } catch (...) {
+                preparation_errors[static_cast<std::size_t>(node)] =
+                    std::current_exception();
             }
         }
-    }
-    for (const auto& error : errors) {
-        if (error) std::rethrow_exception(error);
-    }
-    if (rmsd_scores) {
-        return py::make_tuple(rmsd_scores->as_dict(), scores.as_dict());
-    }
-    return scores.as_dict();
-}
+        preparation_elapsed_ns = static_cast<std::int64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - preparation_start).count());
 
-py::dict search_rmsd_pairs(
-    const Coordinates& coordinates, const CArray<std::int64_t>& offsets,
-    const CArray<std::int64_t>& pairs, double coverage, int num_threads,
-    std::size_t pca_seed_count, std::size_t cross_seed_beam_size,
-    std::uint32_t relaxation_mask, std::size_t beam_size) {
-    if (coordinates.ndim() != 2 || coordinates.shape(1) != 3) {
-        throw std::invalid_argument("coordinates must have shape (total_points, 3)");
-    }
-    if (offsets.ndim() != 1 || offsets.size() == 0 ||
-        pairs.ndim() != 2 || pairs.shape(1) != 2) {
-        throw std::invalid_argument(
-            "offsets must have shape (nodes + 1,) and pairs must have shape (B, 2)");
-    }
-    if (!std::isfinite(coverage) || !(coverage > 0.0 && coverage <= 1.0)) {
-        throw std::invalid_argument("coverage must satisfy 0 < coverage <= 1");
-    }
-    if (num_threads < 0) {
-        throw std::invalid_argument("num_threads must be nonnegative");
-    }
-    if (pca_seed_count == 0 || pca_seed_count > 4) {
-        throw std::invalid_argument("pca seed count must be in [1, 4]");
-    }
-    if (cross_seed_beam_size == 0 || cross_seed_beam_size > pca_seed_count) {
-        throw std::invalid_argument("cross-seed beam must be in [1, pca seed count]");
-    }
-    const auto node_count = offsets.size() - 1;
-    const auto pair_count = pairs.shape(0);
-    const auto* boundaries = offsets.data();
-    const auto* indices = pairs.data();
-    const auto* points = coordinates.data();
-    if (boundaries[0] != 0 || boundaries[node_count] != coordinates.shape(0)) {
-        throw std::invalid_argument("offsets must span the coordinate array");
-    }
-
-    std::vector<unsigned char> used_nodes(node_count);
-    std::vector<std::size_t> matched_counts(pair_count);
-    for (py::ssize_t index = 0; index < pair_count; ++index) {
-        const auto left = indices[2 * index];
-        const auto right = indices[2 * index + 1];
-        if (left < 0 || right < 0 || left >= node_count || right >= node_count) {
-            throw std::invalid_argument(
-                "out-of-range node index at alignment pair " + std::to_string(index));
-        }
-        const auto source_count = static_cast<std::size_t>(
-            boundaries[left + 1] - boundaries[left]);
-        const auto target_count = static_cast<std::size_t>(
-            boundaries[right + 1] - boundaries[right]);
-        if (source_count == 0 || target_count == 0) {
-            throw std::invalid_argument("alignment pairs must reference nonempty nodes");
-        }
-        const auto matched = static_cast<std::size_t>(std::ceil(
-            coverage * static_cast<double>(std::max(source_count, target_count))));
-        if (matched == 0 || matched > std::min(source_count, target_count)) {
-            throw std::invalid_argument(
-                "coverage is infeasible for alignment pair " + std::to_string(index));
-        }
-        matched_counts[index] = matched;
-        used_nodes[left] = used_nodes[right] = 1;
-    }
-
-    py::array_t<double> rmsd(pair_count), loss(pair_count), elapsed_ns(pair_count);
-    py::array_t<std::uint64_t> steps(pair_count), unique_assignments(pair_count);
-    py::array_t<std::uint32_t> matched(pair_count);
-    py::array_t<float> pca_fitted_rmsd({pair_count, py::ssize_t{4}});
-    auto* rmsd_data = rmsd.mutable_data();
-    auto* loss_data = loss.mutable_data();
-    auto* elapsed_data = elapsed_ns.mutable_data();
-    auto* steps_data = steps.mutable_data();
-    auto* unique_data = unique_assignments.mutable_data();
-    auto* matched_data = matched.mutable_data();
-    auto* pca_fitted_data = pca_fitted_rmsd.mutable_data();
-
-#ifdef _OPENMP
-    const int available = omp_get_max_threads();
-    const int requested = num_threads == 0 ? available : std::min(num_threads, available);
-    const auto threads = static_cast<int>(
-        std::clamp<py::ssize_t>(pair_count, 1, requested));
-#endif
-    std::vector<std::exception_ptr> preparation_errors(node_count);
-    std::vector<std::exception_ptr> errors(pair_count);
-    std::vector<std::vector<float>> fitted_rmsd_trace(pair_count);
-    std::vector<std::vector<std::uint16_t>> query_count_trace(pair_count);
-    {
-        py::gil_scoped_release release;
-        std::vector<detail::PreparedCloud> prepared(node_count);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 8) num_threads(threads) if(threads > 1)
 #endif
-        for (py::ssize_t node = 0; node < node_count; ++node) {
-            if (!used_nodes[node]) continue;
+        for (py::ssize_t index = 0; index < pair_count; ++index) {
             try {
-                const auto size = static_cast<std::size_t>(
-                    boundaries[node + 1] - boundaries[node]);
-                prepared[node] = detail::center(
-                    points + 3 * boundaries[node], size, true);
-                detail::prepare_pca_axes(prepared[node]);
-            } catch (...) {
-                preparation_errors[node] = std::current_exception();
-            }
-        }
-#ifdef _OPENMP
-#pragma omp parallel num_threads(threads) if(threads > 1)
-#endif
-        {
-#ifdef _OPENMP
-#pragma omp for schedule(dynamic, 8)
-#endif
-            for (py::ssize_t index = 0; index < pair_count; ++index) {
-                try {
-                    const auto left = indices[2 * index];
-                    const auto right = indices[2 * index + 1];
-                    if (preparation_errors[left]) {
-                        std::rethrow_exception(preparation_errors[left]);
-                    }
-                    if (preparation_errors[right]) {
-                        std::rethrow_exception(preparation_errors[right]);
-                    }
-                    const auto start = std::chrono::steady_clock::now();
-                    auto& source = prepared[left].points.size() <= prepared[right].points.size()
-                        ? prepared[left] : prepared[right];
-                    auto& target = prepared[left].points.size() <= prepared[right].points.size()
-                        ? prepared[right] : prepared[left];
-                    auto result = detail::search_rmsd_prepared(
-                        source, target, matched_counts[index],
-                        relaxation_mask, beam_size, false,
-                        pca_seed_count, cross_seed_beam_size);
-                    elapsed_data[index] = std::chrono::duration_cast<
-                        std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - start).count();
-                    rmsd_data[index] = result.best.rmsd;
-                    loss_data[index] = result.best.loss;
-                    steps_data[index] = result.steps.size();
-                    unique_data[index] = result.unique_assignments;
-                    matched_data[index] = static_cast<std::uint32_t>(
-                        matched_counts[index]);
-                    for (std::size_t pca_index = 0; pca_index < 4; ++pca_index) {
-                        pca_fitted_data[4 * index + pca_index] =
-                            static_cast<float>(
-                                result.pca_screening_fitted_rmsd[pca_index]);
-                    }
-                    auto& fitted_trace = fitted_rmsd_trace[index];
-                    auto& query_trace = query_count_trace[index];
-                    fitted_trace.reserve(result.steps.size());
-                    query_trace.reserve(result.steps.size());
-                    std::size_t query_count = result.cross_seed_screening_queries;
-                    for (const auto& step : result.steps) {
-                        if (!step.rotation_cache_hit) {
-                            ++query_count;
-                        }
-                        fitted_trace.push_back(
-                            static_cast<float>(step.fitted_rmsd));
-                        query_trace.push_back(
-                            static_cast<std::uint16_t>(query_count));
-                    }
-                } catch (...) {
-                    errors[index] = std::current_exception();
+                const PairSpec& spec = specs[static_cast<std::size_t>(index)];
+                PairResult& output = results[static_cast<std::size_t>(index)];
+                const auto internal_source_node =
+                    spec.swapped ? spec.right : spec.left;
+                const auto internal_target_node =
+                    spec.swapped ? spec.left : spec.right;
+                const auto source_node = static_cast<std::size_t>(
+                    internal_source_node);
+                const auto target_node = static_cast<std::size_t>(
+                    internal_target_node);
+                if (preparation_errors[source_node]) {
+                    std::rethrow_exception(preparation_errors[source_node]);
                 }
+                if (preparation_errors[target_node]) {
+                    std::rethrow_exception(preparation_errors[target_node]);
+                }
+
+                if (config.objective == ObjectiveKind::rmsd) {
+                    RMSDAlignmentRun result = detail::align_rmsd_prepared(
+                        prepared[source_node], prepared[target_node],
+                        spec.matched_count, spec.relaxation_mask,
+                        config.beam_size, config.profile_seed,
+                        config.pca_seeds, cross_seed);
+                    Alignment alignment = std::move(result.best);
+                    output.elapsed_ns = result.total_ns;
+                    output.steps = result.steps;
+                    output.unique_assignments = result.unique_assignments;
+                    binding_detail::restore_input_order(
+                        alignment, spec.swapped, spec.source_count);
+                    output.rmsd = alignment.rmsd;
+                    output.tm_score = alignment.tm_score;
+                    output.loss = alignment.loss;
+                    output.matched_count = static_cast<std::uint32_t>(
+                        assignment_cardinality(alignment.assignment));
+                    if (return_alignment) {
+                        output.alignment.emplace(std::move(alignment));
+                    }
+                } else {
+                    AlignmentRun result =
+                        detail::align_tm_prepared(
+                        prepared[source_node], prepared[target_node],
+                        spec.matched_count, tm_objective,
+                        tm_options);
+                    Alignment alignment = std::move(result.best);
+                    output.elapsed_ns = result.total_ns;
+                    output.steps = result.steps;
+                    output.unique_assignments = result.unique_assignments;
+                    binding_detail::restore_input_order(
+                        alignment, spec.swapped, spec.source_count);
+                    output.rmsd = alignment.rmsd;
+                    output.tm_score = alignment.tm_score;
+                    output.loss = alignment.loss;
+                    output.matched_count = static_cast<std::uint32_t>(
+                        assignment_cardinality(alignment.assignment));
+                    if (return_alignment) {
+                        output.alignment.emplace(std::move(alignment));
+                    }
+                }
+            } catch (...) {
+                errors[static_cast<std::size_t>(index)] =
+                    std::current_exception();
             }
         }
     }
     for (const auto& error : errors) {
-        if (error) std::rethrow_exception(error);
+        if (error) {
+            std::rethrow_exception(error);
+        }
     }
 
-    py::array_t<std::uint64_t> trace_offsets(pair_count + 1);
-    auto* trace_offsets_data = trace_offsets.mutable_data();
-    trace_offsets_data[0] = 0;
+    py::array_t<double> rmsd(pair_count);
+    py::array_t<double> loss(pair_count);
+    py::array_t<std::int64_t> elapsed_ns(pair_count);
+    py::array_t<std::uint64_t> steps(pair_count);
+    py::array_t<std::uint64_t> unique_assignments(pair_count);
+    py::array_t<std::uint32_t> matched_count(pair_count);
+    py::array_t<double> tm_score(
+        config.objective == ObjectiveKind::tm ? pair_count : 0);
     for (py::ssize_t index = 0; index < pair_count; ++index) {
-        trace_offsets_data[index + 1] = trace_offsets_data[index]
-            + fitted_rmsd_trace[index].size();
-    }
-    const auto trace_count = static_cast<py::ssize_t>(
-        trace_offsets_data[pair_count]);
-    py::array_t<float> trace_fitted_rmsd(trace_count);
-    py::array_t<std::uint16_t> trace_query_count(trace_count);
-    auto* trace_fitted_data = trace_fitted_rmsd.mutable_data();
-    auto* trace_query_data = trace_query_count.mutable_data();
-    for (py::ssize_t index = 0; index < pair_count; ++index) {
-        const auto offset = static_cast<std::size_t>(trace_offsets_data[index]);
-        std::copy(
-            fitted_rmsd_trace[index].begin(), fitted_rmsd_trace[index].end(),
-            trace_fitted_data + offset);
-        std::copy(
-            query_count_trace[index].begin(), query_count_trace[index].end(),
-            trace_query_data + offset);
+        const PairResult& result = results[static_cast<std::size_t>(index)];
+        rmsd.mutable_data()[index] = result.rmsd;
+        loss.mutable_data()[index] = result.loss;
+        elapsed_ns.mutable_data()[index] = result.elapsed_ns;
+        steps.mutable_data()[index] = result.steps;
+        unique_assignments.mutable_data()[index] = result.unique_assignments;
+        matched_count.mutable_data()[index] = result.matched_count;
+        if (config.objective == ObjectiveKind::tm) {
+            tm_score.mutable_data()[index] = *result.tm_score;
+        }
     }
 
-    py::dict result;
-    result["rmsd"] = std::move(rmsd);
-    result["loss"] = std::move(loss);
-    result["elapsed_ns"] = std::move(elapsed_ns);
-    result["steps"] = std::move(steps);
-    result["unique_assignments"] = std::move(unique_assignments);
-    result["matched_count"] = std::move(matched);
-    result["pca_fitted_rmsd"] = std::move(pca_fitted_rmsd);
-    result["trace_offsets"] = std::move(trace_offsets);
-    result["trace_fitted_rmsd"] = std::move(trace_fitted_rmsd);
-    result["trace_query_count"] = std::move(trace_query_count);
-    return result;
+    py::dict output;
+    output["objective"] =
+        config.objective == ObjectiveKind::rmsd ? "rmsd" : "tm";
+    output["rmsd"] = std::move(rmsd);
+    output["tm_score"] = config.objective == ObjectiveKind::tm
+        ? py::object(std::move(tm_score)) : py::object(py::none());
+    output["loss"] = std::move(loss);
+    output["elapsed_ns"] = std::move(elapsed_ns);
+    output["matched_count"] = std::move(matched_count);
+    output["steps"] = std::move(steps);
+    output["unique_assignments"] = std::move(unique_assignments);
+    output["preparation_elapsed_ns"] = preparation_elapsed_ns;
+
+    if (!return_alignment) {
+        output["rotation"] = py::none();
+        output["translation"] = py::none();
+        output["assignment"] = py::none();
+        output["assignment_offsets"] = py::none();
+        return output;
+    }
+
+    py::array_t<double> rotation(
+        {pair_count, py::ssize_t{3}, py::ssize_t{3}});
+    py::array_t<double> translation(
+        {pair_count, py::ssize_t{3}});
+    py::array_t<std::uint64_t> assignment_offsets(pair_count + 1);
+    auto* assignment_offsets_data = assignment_offsets.mutable_data();
+    assignment_offsets_data[0] = 0;
+    for (py::ssize_t index = 0; index < pair_count; ++index) {
+        assignment_offsets_data[index + 1] =
+            assignment_offsets_data[index] +
+            results[static_cast<std::size_t>(index)]
+                .alignment->assignment.size();
+    }
+    py::array_t<py::ssize_t> assignment(
+        static_cast<py::ssize_t>(assignment_offsets_data[pair_count]));
+    for (py::ssize_t index = 0; index < pair_count; ++index) {
+        const Alignment& alignment =
+            *results[static_cast<std::size_t>(index)].alignment;
+        for (py::ssize_t row = 0; row < 3; ++row) {
+            std::copy(
+                alignment.transform.rotation[row].begin(),
+                alignment.transform.rotation[row].end(),
+                rotation.mutable_data(index, row));
+        }
+        std::copy(
+            alignment.transform.translation.begin(),
+            alignment.transform.translation.end(),
+            translation.mutable_data(index));
+        auto* assignment_data = assignment.mutable_data() +
+            assignment_offsets_data[index];
+        for (std::size_t row = 0;
+             row < alignment.assignment.size(); ++row) {
+            assignment_data[row] =
+                alignment.assignment[row] == unmatched_index
+                ? py::ssize_t{-1}
+                : static_cast<py::ssize_t>(alignment.assignment[row]);
+        }
+    }
+    output["rotation"] = std::move(rotation);
+    output["translation"] = std::move(translation);
+    output["assignment"] = std::move(assignment);
+    output["assignment_offsets"] = std::move(assignment_offsets);
+    return output;
 }
 
 }  // namespace
 
-void bind_batch(py::module_& alignment) {
-    alignment.def(
-        "align_transport_pairs",
-        [](const Coordinates& coordinates, const CArray<std::int64_t>& offsets,
-           const CArray<std::int64_t>& pairs, const py::dict& objective,
-           const py::dict& initialization, const py::dict& options,
-           int num_threads) {
-            return score_transport_pairs(
-                coordinates, offsets, pairs, objective, initialization, options,
-                num_threads, false);
-        },
+void bind_batch(py::module_& module) {
+    module.def(
+        "align_pairs", &align_pairs,
         py::arg("coordinates"), py::arg("offsets"), py::arg("pairs"),
-        py::arg("objective"), py::arg("initialization"), py::arg("options"),
-        py::arg("num_threads") = 0);
-    alignment.def(
-        "align_transport_pairs_rmsd_tm",
-        [](const Coordinates& coordinates, const CArray<std::int64_t>& offsets,
-           const CArray<std::int64_t>& pairs, const py::dict& objective,
-           const py::dict& initialization, const py::dict& options,
-           int num_threads) {
-            return score_transport_pairs(
-                coordinates, offsets, pairs, objective, initialization, options,
-                num_threads, true);
-        },
-        py::arg("coordinates"), py::arg("offsets"), py::arg("pairs"),
-        py::arg("objective"), py::arg("initialization"), py::arg("options"),
-        py::arg("num_threads") = 0);
-    alignment.def(
-        "search_rmsd_pairs",
-        &search_rmsd_pairs,
-        py::arg("coordinates"), py::arg("offsets"), py::arg("pairs"),
-        py::arg("coverage"), py::arg("num_threads") = 0,
-        py::arg("pca_seed_count") = 4,
-        py::arg("cross_seed_beam_size") = 1,
-        py::arg("relaxation_mask") = 0,
-        py::arg("beam_size") = 1);
+        py::arg("options"), py::arg("num_threads") = 8,
+        py::arg("return_alignment") = false);
 }
 
 }  // namespace pocketregister_native

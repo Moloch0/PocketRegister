@@ -1,10 +1,14 @@
 """Rigid registration of unordered three-dimensional point sets."""
 
-__version__ = "0.1.0"
+__version__ = "2026.12.3"
 
-from .api import search, search_pairs
+from .api import align, align_pairs
+from .models import Alignment, AlignmentResult, PairAlignmentResult
 
 __all__ = [
-    "search",
-    "search_pairs",
+    "Alignment",
+    "AlignmentResult",
+    "PairAlignmentResult",
+    "align",
+    "align_pairs",
 ]

@@ -1,5 +1,5 @@
-#include "alignment_search_common.hpp"
-#include "rmsd_search.hpp"
+#include "alignment_common.hpp"
+#include "rmsd_alignment.hpp"
 
 #include <algorithm>
 #include <array>
@@ -30,8 +30,6 @@ struct RotationQuery {
     const FittedAssignment* fitted = nullptr;
     std::size_t columns_offset = 0;
     bool has_columns = false;
-    double loss = infinity;
-    bool assignment_cache_hit = false;
 };
 
 struct HardState {
@@ -98,7 +96,6 @@ struct SmallIdSet {
 };
 
 struct RelaxedPose {
-    std::string_view source;
     Mat3 rotation;
 };
 
@@ -495,11 +492,14 @@ bool evaluate_rmsd_row_avx2(
     std::size_t col = 0;
     for (; col + 4 <= count; col += 4) {
         const __m256d dx = _mm256_sub_pd(
-            moved_x, _mm256_loadu_pd(target[0].data() + col));
+            moved_x, _mm256_cvtps_pd(_mm_loadu_ps(
+                target[0].data() + col)));
         const __m256d dy = _mm256_sub_pd(
-            moved_y, _mm256_loadu_pd(target[1].data() + col));
+            moved_y, _mm256_cvtps_pd(_mm_loadu_ps(
+                target[1].data() + col)));
         const __m256d dz = _mm256_sub_pd(
-            moved_z, _mm256_loadu_pd(target[2].data() + col));
+            moved_z, _mm256_cvtps_pd(_mm_loadu_ps(
+                target[2].data() + col)));
         const __m256d squared = _mm256_add_pd(
             _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
             _mm256_mul_pd(dz, dz));
@@ -532,11 +532,14 @@ bool evaluate_rmsd_row_avx512(
     std::size_t col = 0;
     for (; col + 8 <= count; col += 8) {
         const __m512d dx = _mm512_sub_pd(
-            moved_x, _mm512_loadu_pd(target[0].data() + col));
+            moved_x, _mm512_cvtps_pd(_mm256_loadu_ps(
+                target[0].data() + col)));
         const __m512d dy = _mm512_sub_pd(
-            moved_y, _mm512_loadu_pd(target[1].data() + col));
+            moved_y, _mm512_cvtps_pd(_mm256_loadu_ps(
+                target[1].data() + col)));
         const __m512d dz = _mm512_sub_pd(
-            moved_z, _mm512_loadu_pd(target[2].data() + col));
+            moved_z, _mm512_cvtps_pd(_mm256_loadu_ps(
+                target[2].data() + col)));
         const __m512d squared = _mm512_add_pd(
             _mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)),
             _mm512_mul_pd(dz, dz));
@@ -608,8 +611,8 @@ std::optional<QueryAnalysis> update_and_analyze_query(
         } else
 #endif
         {
-            valid = evaluate_costs(
-                grid.transformed[row], target, Loss::rmsd(), row_costs);
+            valid = evaluate_rmsd_costs(
+                grid.transformed[row], target, row_costs);
         }
         if (!valid) {
             return std::nullopt;
@@ -666,11 +669,14 @@ void relaxed_neighbors_avx2(
             const __m256d score = _mm256_add_pd(
                 _mm256_add_pd(
                     _mm256_mul_pd(
-                        moved_x, _mm256_loadu_pd(target_axes[0].data() + col)),
+                        moved_x, _mm256_cvtps_pd(_mm_loadu_ps(
+                            target_axes[0].data() + col))),
                     _mm256_mul_pd(
-                        moved_y, _mm256_loadu_pd(target_axes[1].data() + col))),
+                        moved_y, _mm256_cvtps_pd(_mm_loadu_ps(
+                            target_axes[1].data() + col)))),
                 _mm256_mul_pd(
-                    moved_z, _mm256_loadu_pd(target_axes[2].data() + col)));
+                    moved_z, _mm256_cvtps_pd(_mm_loadu_ps(
+                        target_axes[2].data() + col))));
             const __m256d row_higher =
                 _mm256_cmp_pd(score, best_values, _CMP_GT_OQ);
             best_values = _mm256_blendv_pd(best_values, score, row_higher);
@@ -749,11 +755,14 @@ void relaxed_neighbors_avx512(
             const __m512d score = _mm512_add_pd(
                 _mm512_add_pd(
                     _mm512_mul_pd(
-                        moved_x, _mm512_loadu_pd(target_axes[0].data() + col)),
+                        moved_x, _mm512_cvtps_pd(_mm256_loadu_ps(
+                            target_axes[0].data() + col))),
                     _mm512_mul_pd(
-                        moved_y, _mm512_loadu_pd(target_axes[1].data() + col))),
+                        moved_y, _mm512_cvtps_pd(_mm256_loadu_ps(
+                            target_axes[1].data() + col)))),
                 _mm512_mul_pd(
-                    moved_z, _mm512_loadu_pd(target_axes[2].data() + col)));
+                    moved_z, _mm512_cvtps_pd(_mm256_loadu_ps(
+                        target_axes[2].data() + col))));
             const __mmask8 row_higher =
                 _mm512_cmp_pd_mask(score, best_values, _CMP_GT_OQ);
             best_values = _mm512_mask_mov_pd(
@@ -903,8 +912,7 @@ RelaxedPoses relaxed_poses(
     }
 
     RelaxedPoses result;
-    const auto add = [&](std::uint32_t flag, std::string_view source_name,
-                         const Mat3& moment) {
+    const auto add = [&](std::uint32_t flag, const Mat3& moment) {
         if (!(relaxation_mask & flag)) {
             return;
         }
@@ -919,23 +927,22 @@ RelaxedPoses relaxed_poses(
                 return pose.rotation == *candidate;
             });
         if (!duplicate) {
-            result.values[result.count++] = RelaxedPose{source_name, *candidate};
+            result.values[result.count++] = RelaxedPose{*candidate};
         }
     };
-    add(relax_row, "row", row_moment);
-    add(relax_column, "column", column_moment);
+    add(relax_row, row_moment);
+    add(relax_column, column_moment);
     if (mutual_count != 0) {
-        add(relax_mutual, "mutual", mutual_moment);
+        add(relax_mutual, mutual_moment);
     }
-    add(relax_collision_balanced, "collision_balanced",
-        collision_balanced_moment);
+    add(relax_collision_balanced, collision_balanced_moment);
     return result;
 }
 
 }  // namespace
 
-RMSDSearchResult search_rmsd_prepared(
-    PreparedCloud& source, PreparedCloud& target,
+RMSDAlignmentRun align_rmsd_prepared(
+    const PreparedCloud& source, const PreparedCloud& target,
     std::size_t matched_count,
     std::uint32_t relaxation_mask, std::size_t beam_size,
     bool profile_seed, std::size_t pca_seed_count,
@@ -944,29 +951,29 @@ RMSDSearchResult search_rmsd_prepared(
     const std::size_t target_count = target.points.size();
     if (relaxation_mask & ~all_relaxations) {
         throw std::invalid_argument(
-            "RMSD search: unknown relaxation mask");
+            "RMSD alignment: unknown relaxation mask");
     }
     if (beam_size == 0) {
         throw std::invalid_argument(
-            "RMSD search: beam size must be positive");
+            "RMSD alignment: beam size must be positive");
     }
     if (pca_seed_count == 0 || pca_seed_count > 4) {
         throw std::invalid_argument(
-            "RMSD search: PCA seed count must be in [1, 4]");
+            "RMSD alignment: PCA seed count must be in [1, 4]");
     }
     if (cross_seed_beam_size == 0 ||
         cross_seed_beam_size > pca_seed_count) {
         throw std::invalid_argument(
-            "RMSD search: cross-seed beam must be in [1, PCA seed count]");
+            "RMSD alignment: cross-seed beam must be in [1, PCA seed count]");
     }
     if (profile_seed && relaxation_mask != 0) {
         throw std::invalid_argument(
-            "RMSD search: profile seed cannot be combined with relaxation");
+            "RMSD alignment: profile seed cannot be combined with relaxation");
     }
     if (profile_seed &&
         (pca_seed_count != 4 || cross_seed_beam_size != 4)) {
         throw std::invalid_argument(
-            "RMSD search: profile seed requires the full four-PCA width");
+            "RMSD alignment: profile seed requires the full four-PCA width");
     }
     if (source_count != target_count && relaxation_mask != 0) {
         throw std::invalid_argument(
@@ -974,37 +981,34 @@ RMSDSearchResult search_rmsd_prepared(
     }
     if (matched_count == 0 || matched_count > source_count) {
         throw std::invalid_argument(
-            "RMSD search matched count must be in [1, source count]");
+            "RMSD alignment matched count must be in [1, source count]");
     }
     if (matched_count != source_count && relaxation_mask != 0) {
         throw std::invalid_argument(
             "RMSD relaxation requires all source points to be matched");
     }
-    const auto start = SearchClock::now();
+    const auto start = AlignmentClock::now();
     const std::size_t count = source_count;
     auto& x = source;
     auto& y = target;
 
-    RMSDSearchResult result;
-    result.profile_seed = profile_seed;
-    result.relaxation_beam_size = beam_size;
+    RMSDAlignmentRun result;
     if (source_count == 1) {
         result.best.assignment = {0};
-        result.best.transform.translation = y.points[0];
+        result.best.transform.translation = to_vec3(y.points[0]);
         restore_translation(result.best.transform, x.mean, y.mean);
-        result.total_ns = search_ns(start);
+        result.total_ns = alignment_ns(start);
         return result;
     }
 
     std::vector<Mat3> pca = strict_pca_rotations(x, y);
     if (pca.empty()) {
-        throw std::runtime_error("RMSD search: pca_degenerate");
+        throw std::runtime_error("RMSD alignment: pca_degenerate");
     }
     if (pca.size() > pca_seed_count) {
         pca.resize(pca_seed_count);
     }
-    result.pca_candidates = pca.size();
-    result.cross_seed_beam_size = std::min(
+    const std::size_t effective_cross_seed_beam_size = std::min(
         cross_seed_beam_size, pca.size());
 
     MatchWorkspace workspace;
@@ -1024,22 +1028,13 @@ RMSDSearchResult search_rmsd_prepared(
     if (relaxation_mask == 0) {
         rotation_queries.reserve(24);
         fits.reserve(16);
-        result.basins.reserve(
-            pca.size() + static_cast<std::size_t>(profile_seed));
-        result.steps.reserve(profile_seed ? 25 : 24);
-    } else if (beam_size == 1 && result.cross_seed_beam_size == 1) {
+    } else if (beam_size == 1 && effective_cross_seed_beam_size == 1) {
         rotation_queries.reserve(32);
         fits.reserve(24);
-        result.basins.reserve(8);
-        result.steps.reserve(32);
-        result.relaxation_trace.reserve(16);
         dual_pool.values.reserve(count * 32);
     } else {
         rotation_queries.reserve(64);
         fits.reserve(48);
-        result.basins.reserve(24);
-        result.steps.reserve(40);
-        result.relaxation_trace.reserve(40);
         dual_pool.values.reserve(count * 64);
     }
     std::optional<HardState> best;
@@ -1047,21 +1042,20 @@ RMSDSearchResult search_rmsd_prepared(
     struct InternedAssignment {
         const std::vector<std::size_t>* assignment;
         const FittedAssignment* fitted;
-        bool cache_hit;
     };
 
     const auto intern_assignment = [&](std::vector<std::size_t> assignment)
             -> InternedAssignment {
         auto [fit, inserted] = fits.try_emplace(std::move(assignment));
         if (!inserted) {
-            return {&fit->first, &fit->second, true};
+            return {&fit->first, &fit->second};
         }
         try {
             const auto fitted_pose = fit_rmsd_pose(
                 x.points, y.points, fit->first, matched_count);
             if (!fitted_pose) {
                 throw std::overflow_error(
-                    "RMSD search: rigid fit is out of range");
+                    "RMSD alignment: rigid fit is out of range");
             }
             const double fitted_loss = rmsd_loss_at_transform(
                 x.points, y.points, *fitted_pose, fit->first, matched_count);
@@ -1071,33 +1065,29 @@ RMSDSearchResult search_rmsd_prepared(
             fits.erase(fit);
             throw;
         }
-        return {&fit->first, &fit->second, false};
+        return {&fit->first, &fit->second};
     };
 
-    const auto update_best = [&](const HardState& state, std::size_t pca_index,
-                                 std::size_t stage, std::string_view source_name) {
+    const auto update_best = [&](const HardState& state) {
         if (!best || state.fitted->loss < best->fitted->loss) {
             best = state;
-            result.best_pca = pca_index;
-            result.best_stage = stage;
-            result.best_source = source_name;
         }
     };
 
     const auto exact_query = [&](const RigidTransform& pose)
-            -> std::pair<const RotationQuery*, bool> {
+            -> const RotationQuery* {
         auto [query, inserted] = rotation_queries.try_emplace(pose);
         if (!inserted) {
-            return {&query->second, true};
+            return &query->second;
         }
         try {
             auto solved = solve_assignment_at_transform(
                 x.points, y.axes, pose, Loss::rmsd(),
                 costs, assignment_solver, false,
-                nullptr, nullptr, nullptr, true, matched_count);
+                false, matched_count);
             if (!solved) {
                 throw std::overflow_error(
-                    "RMSD search: RMSD costs are out of range");
+                    "RMSD alignment: RMSD costs are out of range");
             }
             std::size_t columns_offset = 0;
             bool has_columns = false;
@@ -1113,30 +1103,21 @@ RMSDSearchResult search_rmsd_prepared(
                 interned.assignment,
                 interned.fitted,
                 columns_offset,
-                has_columns,
-                solved->loss,
-                interned.cache_hit};
+                has_columns};
         } catch (...) {
             rotation_queries.erase(query);
             throw;
         }
-        return {&query->second, false};
+        return &query->second;
     };
 
-    const auto close_from_pose = [&](const RigidTransform& initial_pose,
-                                         std::size_t pca_index,
-                                         std::size_t stage,
-                                         std::string_view source_name) {
-        const std::size_t basin_index = result.basins.size();
-        RMSDBasin basin;
-        basin.index = basin_index;
+    const auto close_from_pose = [&](const RigidTransform& initial_pose) {
         RigidTransform pose = initial_pose;
         SmallIdSet<8> seen_assignments;
         std::optional<HardState> state;
 
-        for (std::size_t iteration = 0;; ++iteration) {
-            const auto [query_ptr, rotation_cache_hit] = exact_query(pose);
-            const RotationQuery& query = *query_ptr;
+        for (;;) {
+            const RotationQuery& query = *exact_query(pose);
 
             const FittedAssignment& fitted = *query.fitted;
             const bool repeated = seen_assignments.contains(fitted.id);
@@ -1149,42 +1130,20 @@ RMSDSearchResult search_rmsd_prepared(
                     query.columns_offset,
                     query.has_columns,
                     query.fitted};
-                update_best(*state, pca_index, stage, source_name);
+                update_best(*state);
             }
-
-            result.steps.push_back(RMSDClosureStep{
-                basin_index,
-                iteration,
-                transform_key(pose),
-                fitted.id,
-                rotation_cache_hit,
-                rotation_cache_hit || query.assignment_cache_hit,
-                repeated,
-                query.loss,
-                fitted.loss,
-                std::sqrt(query.loss),
-                std::sqrt(fitted.loss),
-            });
-            ++basin.queries;
+            ++result.steps;
 
             if (repeated) {
-                basin.unique_assignments = seen_assignments.size();
-                basin.repeated_assignment_id = fitted.id;
-                basin.best_loss = state->fitted->loss;
-                basin.best_rmsd = std::sqrt(state->fitted->loss);
                 break;
             }
             pose = fitted.pose;
         }
-        result.basins.push_back(basin);
         return *state;
     };
 
     const auto evaluate_relaxation = [&](const RelaxedPose& proposal,
-                                         const HardState& parent,
-                                         std::size_t pca_index,
-                                         std::size_t round) {
-        std::string_view resolution = "cache";
+                                         const HardState& parent) {
         const RigidTransform proposal_pose{proposal.rotation, {}};
         auto [query, inserted] = rotation_queries.try_emplace(proposal_pose);
         if (inserted) {
@@ -1206,100 +1165,66 @@ RMSDSearchResult search_rmsd_prepared(
                 bool has_columns = true;
                 const std::vector<std::size_t>* assignment_ptr = nullptr;
                 const FittedAssignment* fitted_ptr = nullptr;
-                bool assignment_cache_hit = false;
                 if (analysis->dual_certificate) {
                     assignment_ptr = parent.assignment;
                     fitted_ptr = parent.fitted;
                     columns_offset = parent.columns_offset;
-                    assignment_cache_hit = true;
-                    resolution = "dual";
-                    ++result.relaxation_dual_certificates;
                 } else if (analysis->row_bijection) {
                     assignment = relaxation_workspace->row_assignment;
                     columns_offset = dual_pool.append_zero(count);
-                    resolution = "row_bijection";
-                    ++result.relaxation_row_bijections;
                 } else if (analysis->column_bijection) {
                     assignment = relaxation_workspace->inverted_assignment;
                     columns_offset = dual_pool.append(
                         relaxation_workspace->column_value);
-                    resolution = "column_bijection";
-                    ++result.relaxation_column_bijections;
                 } else {
                     assignment = assignment_solver.solve_seeded(
                         costs.costs, *parent.assignment, parent_columns);
                     const auto solved_columns =
                         assignment_solver.column_potentials();
                     columns_offset = dual_pool.append(solved_columns);
-                    resolution = "lsap";
-                    ++result.relaxation_lsap_solves;
                 }
                 if (!assignment_ptr) {
                     const InternedAssignment interned =
                         intern_assignment(std::move(assignment));
                     assignment_ptr = interned.assignment;
                     fitted_ptr = interned.fitted;
-                    assignment_cache_hit = interned.cache_hit;
                 }
-                const double loss = mean_assignment_cost(
-                    costs.costs, count, *assignment_ptr, matched_count);
                 query->second = RotationQuery{
                     assignment_ptr,
                     fitted_ptr,
                     columns_offset,
-                    has_columns,
-                    loss,
-                    assignment_cache_hit};
+                    has_columns};
             } catch (...) {
                 rotation_queries.erase(query);
                 throw;
             }
         }
 
-        const FittedAssignment& fitted = *query->second.fitted;
         HardState child{
             query->second.assignment,
             query->second.columns_offset,
             query->second.has_columns,
             query->second.fitted,
         };
-        update_best(child, pca_index, round + 1, proposal.source);
-        result.relaxation_trace.push_back(RMSDRelaxationCandidate{
-            pca_index,
-            round,
-            parent.fitted->id,
-            proposal.source,
-            resolution,
-            transform_key(proposal.rotation),
-            fitted.id,
-            query->second.loss,
-            fitted.loss,
-            false,
-        });
-        ++result.relaxation_candidates;
+        update_best(child);
         return child;
     };
 
     struct BeamCandidate {
         HardState state;
-        std::size_t trace_index;
-        std::string_view source;
         double parent_loss;
     };
 
     std::vector<std::size_t> active_pca(pca.size());
     std::iota(active_pca.begin(), active_pca.end(), 0);
-    if (result.cross_seed_beam_size < pca.size()) {
-        if (result.cross_seed_beam_size == 1) {
+    if (effective_cross_seed_beam_size < pca.size()) {
+        if (effective_cross_seed_beam_size == 1) {
             std::size_t best_pca = 0;
             double best_loss = infinity;
             for (std::size_t pca_index = 0;
                  pca_index < pca.size(); ++pca_index) {
-                const auto [query, cache_hit] = exact_query(
+                const RotationQuery* query = exact_query(
                     RigidTransform{pca[pca_index], {}});
-                static_cast<void>(cache_hit);
-                result.pca_screening_fitted_rmsd[pca_index] =
-                    std::sqrt(query->fitted->loss);
                 if (query->fitted->loss < best_loss) {
                     best_loss = query->fitted->loss;
                     best_pca = pca_index;
@@ -1311,11 +1236,8 @@ RMSDSearchResult search_rmsd_prepared(
             ranked.reserve(pca.size());
             for (std::size_t pca_index = 0;
                  pca_index < pca.size(); ++pca_index) {
-                const auto [query, cache_hit] = exact_query(
+                const RotationQuery* query = exact_query(
                     RigidTransform{pca[pca_index], {}});
-                static_cast<void>(cache_hit);
-                result.pca_screening_fitted_rmsd[pca_index] =
-                    std::sqrt(query->fitted->loss);
                 ranked.emplace_back(query->fitted->loss, pca_index);
             }
             std::stable_sort(
@@ -1324,19 +1246,17 @@ RMSDSearchResult search_rmsd_prepared(
                     return left.first < right.first;
                 });
             active_pca.clear();
-            active_pca.reserve(result.cross_seed_beam_size);
+            active_pca.reserve(effective_cross_seed_beam_size);
             for (std::size_t index = 0;
-                 index < result.cross_seed_beam_size; ++index) {
+                 index < effective_cross_seed_beam_size; ++index) {
                 active_pca.push_back(ranked[index].second);
             }
         }
-        result.cross_seed_screening_queries = pca.size();
     }
 
     for (const std::size_t pca_index : active_pca) {
         HardState initial = close_from_pose(
-            RigidTransform{pca[pca_index], {}},
-            pca_index, 0, "hard");
+            RigidTransform{pca[pca_index], {}});
         if (relaxation_mask == 0) {
             continue;
         }
@@ -1345,9 +1265,7 @@ RMSDSearchResult search_rmsd_prepared(
         path_assignments.push_back(initial.fitted->id);
         if (beam_size == 1) {
             HardState parent = initial;
-            for (std::size_t round = 0;; ++round) {
-                ++result.relaxation_rounds;
-                ++result.relaxation_expanded_states;
+            for (;;) {
                 SmallIdSet<8> candidate_assignments;
                 std::optional<BeamCandidate> selected;
                 const auto proposals = relaxed_poses(
@@ -1355,10 +1273,8 @@ RMSDSearchResult search_rmsd_prepared(
                     parent.fitted->pose.rotation, relaxation_mask,
                     *relaxation_workspace, selected_relaxation_kernel);
                 for (const RelaxedPose& proposal : proposals) {
-                    const std::size_t trace_index =
-                        result.relaxation_trace.size();
                     HardState candidate = evaluate_relaxation(
-                        proposal, parent, pca_index, round);
+                        proposal, parent);
                     const bool in_path =
                         path_assignments.contains(candidate.fitted->id);
                     const bool duplicate_candidate =
@@ -1367,8 +1283,7 @@ RMSDSearchResult search_rmsd_prepared(
                         !in_path && !duplicate_candidate) {
                         candidate_assignments.push_back(candidate.fitted->id);
                         BeamCandidate eligible{
-                            std::move(candidate), trace_index,
-                            proposal.source, parent.fitted->loss};
+                            std::move(candidate), parent.fitted->loss};
                         if (!selected || eligible.state.fitted->loss <
                                 selected->state.fitted->loss) {
                             selected = std::move(eligible);
@@ -1378,11 +1293,8 @@ RMSDSearchResult search_rmsd_prepared(
                 if (!selected) {
                     break;
                 }
-                result.relaxation_trace[selected->trace_index].accepted = true;
-                ++result.relaxation_accepted;
                 HardState closed = close_from_pose(
-                    selected->state.fitted->pose, pca_index, round + 1,
-                    selected->source);
+                    selected->state.fitted->pose);
                 if (closed.fitted->loss >= selected->parent_loss ||
                     path_assignments.contains(closed.fitted->id)) {
                     break;
@@ -1394,22 +1306,18 @@ RMSDSearchResult search_rmsd_prepared(
         }
 
         std::vector<HardState> beam{initial};
-        for (std::size_t round = 0;; ++round) {
-            ++result.relaxation_rounds;
+        for (;;) {
             std::vector<BeamCandidate> candidates;
             candidates.reserve(beam.size() * 4);
             SmallIdSet<8> candidate_assignments;
             for (const HardState& parent : beam) {
-                ++result.relaxation_expanded_states;
                 const auto proposals = relaxed_poses(
                     x.points, y.points, y.axes,
                     parent.fitted->pose.rotation, relaxation_mask,
                     *relaxation_workspace, selected_relaxation_kernel);
                 for (const RelaxedPose& proposal : proposals) {
-                    const std::size_t trace_index =
-                        result.relaxation_trace.size();
                     HardState candidate = evaluate_relaxation(
-                        proposal, parent, pca_index, round);
+                        proposal, parent);
                     const bool in_path =
                         path_assignments.contains(candidate.fitted->id);
                     const bool duplicate_candidate =
@@ -1418,8 +1326,7 @@ RMSDSearchResult search_rmsd_prepared(
                         !in_path && !duplicate_candidate) {
                         candidate_assignments.push_back(candidate.fitted->id);
                         candidates.push_back(BeamCandidate{
-                            std::move(candidate), trace_index,
-                            proposal.source, parent.fitted->loss});
+                            std::move(candidate), parent.fitted->loss});
                     }
                 }
             }
@@ -1438,11 +1345,8 @@ RMSDSearchResult search_rmsd_prepared(
             next_beam.reserve(selected_count);
             for (std::size_t index = 0; index < selected_count; ++index) {
                 BeamCandidate& selected = candidates[index];
-                result.relaxation_trace[selected.trace_index].accepted = true;
-                ++result.relaxation_accepted;
                 HardState closed = close_from_pose(
-                    selected.state.fitted->pose, pca_index, round + 1,
-                    selected.source);
+                    selected.state.fitted->pose);
                 const bool new_path_assignment =
                     !path_assignments.contains(closed.fitted->id);
                 if (closed.fitted->loss < selected.parent_loss &&
@@ -1464,45 +1368,49 @@ RMSDSearchResult search_rmsd_prepared(
     }
 
     if (profile_seed) {
-        const auto feature_start = SearchClock::now();
-        prepare_axes(x);
-        const Initialization initialization;
-        x.profiles = profiles(x, initialization.profile_quantiles);
-        y.profiles = profiles(y, initialization.profile_quantiles);
-        result.profile_feature_ns = search_ns(feature_start);
-        const RigidTransform profile = initial_transform(
-            x, y, initialization, workspace,
-            &result.profile_cost_ns,
-            &result.profile_solve_ns,
-            &result.profile_fit_ns,
-            matched_count);
-        close_from_pose(profile, pca.size(), 0, "profile");
+        if (x.distance_profiles.size() !=
+                distance_profile_quantile_count * source_count ||
+            y.distance_profiles.size() !=
+                distance_profile_quantile_count * target_count) {
+            throw std::invalid_argument(
+                "RMSD profile alignment requires prepared profile features");
+        }
+        const RigidTransform profile = distance_profile_seed(
+            x, y, workspace, matched_count);
+        close_from_pose(profile);
     }
 
-    result.unique_rotations = rotation_queries.size();
     result.unique_assignments = fits.size();
     result.best.transform = best->fitted->pose;
     result.best.assignment = *best->assignment;
     result.best.rmsd = std::sqrt(best->fitted->loss);
     result.best.loss = best->fitted->loss;
     restore_translation(result.best.transform, x.mean, y.mean);
-    result.total_ns = search_ns(start);
+    result.total_ns = alignment_ns(start);
     return result;
 }
 
-RMSDSearchResult search_rmsd(
-    const double* source, std::size_t source_count,
-    const double* target, std::size_t target_count,
+RMSDAlignmentRun align_rmsd(
+    const float* source, std::size_t source_count,
+    const float* target, std::size_t target_count,
     std::size_t matched_count,
     std::uint32_t relaxation_mask, std::size_t beam_size,
     bool profile_seed, std::size_t pca_seed_count,
     std::size_t cross_seed_beam_size) {
-    SearchProblem problem = prepare_search_problem(
+    const auto start = AlignmentClock::now();
+    AlignmentProblem problem = prepare_alignment_problem(
         source, source_count, target, target_count);
-    return search_rmsd_prepared(
+    if (profile_seed && source_count > 1) {
+        prepare_axes(problem.source);
+        problem.source.distance_profiles = distance_profiles(problem.source);
+        problem.target.distance_profiles = distance_profiles(problem.target);
+    }
+    RMSDAlignmentRun result = align_rmsd_prepared(
         problem.source, problem.target, matched_count,
         relaxation_mask, beam_size, profile_seed,
         pca_seed_count, cross_seed_beam_size);
+    result.total_ns = alignment_ns(start);
+    return result;
 }
 
 }  // namespace pocketregister_native::detail

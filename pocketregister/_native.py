@@ -4,20 +4,12 @@ from __future__ import annotations
 
 try:
     from . import _core
-except ImportError:  # pragma: no cover - depends on whether the extension is built.
-    _core = None
+except ImportError as exc:  # pragma: no cover - build/install boundary.
+    raise ImportError(
+        "PocketRegister requires its C++ core; rebuild the package"
+    ) from exc
 
-
-def available() -> bool:
-    return _core is not None
-
-
-def require() -> None:
-    if _core is None:
-        raise RuntimeError(
-            "the PocketRegister C++ core is unavailable; build the package "
-            "with the configured C++ toolchain"
-        )
-
-
-__all__ = ["available", "require"]
+if getattr(_core, "NATIVE_API_VERSION", None) != 5:
+    raise ImportError(
+        "PocketRegister C++ core is incompatible; rebuild the package"
+    )

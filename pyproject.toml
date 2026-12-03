@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "pocketregister"
-version = "0.1.0"
+version = "2026.12.3"
 description = "Fast rigid registration of unordered three-dimensional point sets"
 readme = "README.md"
 requires-python = ">=3.10"

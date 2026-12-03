@@ -17,13 +17,10 @@ pybind11_add_module(
     src/pocketregister/cloud.cpp
     src/pocketregister/alignment.cpp
     src/pocketregister/assignment.cpp
-    src/pocketregister/landscape_certification.cpp
     src/pocketregister/objective.cpp
     src/pocketregister/rigid_fit.cpp
-    src/pocketregister/rmsd_search.cpp
-    src/pocketregister/solver.cpp
-    src/pocketregister/tm_alignment_search.cpp
-    src/pocketregister/transport.cpp
+    src/pocketregister/rmsd_alignment.cpp
+    src/pocketregister/tm_alignment.cpp
 )
 
 target_compile_features(_core PRIVATE cxx_std_20)

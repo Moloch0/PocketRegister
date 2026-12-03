@@ -1,7 +1,6 @@
 #include "cloud.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -14,7 +13,6 @@ namespace pocketregister_native::detail {
 
 namespace {
 
-enum class CostEvaluation { costs_only, log_plan, scaled_plan };
 enum class AssignmentCostMode { rmsd, half_sum, subnormal };
 
 inline AssignmentCostMode assignment_cost_mode(Loss loss) {
@@ -55,37 +53,24 @@ inline AssignmentRowMinimum first_minimum(
         std::numeric_limits<std::size_t>::max()})
 
 // Keep coordinate streams contiguous for SIMD across target points.
-template <CostEvaluation evaluation>
 #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__ELF__)
 __attribute__((target_clones("avx2", "default")))
 #endif
-bool evaluate_cost_row(const Vec3& moved, const Axes& target, Loss loss,
-                       double* costs, double& objective, const double* plan = nullptr,
-                       const ScaledPlanRow* scaled_plan = nullptr) {
-    const double* x = target[0].data();
-    const double* y = target[1].data();
-    const double* z = target[2].data();
+bool evaluate_rmsd_cost_row(
+    const Vec3& moved, const Axes& target, double* costs) {
+    const float* x = target[0].data();
+    const float* y = target[1].data();
+    const float* z = target[2].data();
     const std::size_t count = target[0].size();
-    double cost_sum = 0;
     int invalid = 0;
-    const bool rmsd = loss.is_rmsd();
-#pragma omp simd reduction(+:cost_sum) reduction(|:invalid)
+#pragma omp simd reduction(|:invalid)
     for (std::size_t col = 0; col < count; ++col) {
         const double dx = moved[0] - x[col];
         const double dy = moved[1] - y[col];
         const double dz = moved[2] - z[col];
         const double squared = dx * dx + dy * dy + dz * dz;
         invalid |= !std::isfinite(squared);
-        const double cost = rmsd ? squared : loss.cost(squared);
-        costs[col] = cost;
-        if constexpr (evaluation == CostEvaluation::log_plan) {
-            cost_sum += plan[col] * cost;
-        } else if constexpr (evaluation == CostEvaluation::scaled_plan) {
-            cost_sum += scaled_plan->mass(col) * cost;
-        }
-    }
-    if constexpr (evaluation != CostEvaluation::costs_only) {
-        objective += cost_sum;
+        costs[col] = squared;
     }
     return invalid == 0;
 }
@@ -95,9 +80,9 @@ bool evaluate_assignment_cost_row_scalar(
     const Vec3& moved, const Axes& target, Loss loss, double* costs,
     AssignmentRowMinimum& raw_minimum, const double* column_potentials,
     AssignmentRowMinimum* reduced_minimum) {
-    const double* x = target[0].data();
-    const double* y = target[1].data();
-    const double* z = target[2].data();
+    const float* x = target[0].data();
+    const float* y = target[1].data();
+    const float* z = target[2].data();
     const std::size_t count = target[0].size();
     AssignmentRowMinimum raw{
         std::numeric_limits<double>::infinity(), count};
@@ -163,9 +148,9 @@ bool evaluate_assignment_cost_row_avx2(
     const Vec3& moved, const Axes& target, Loss loss, double* costs,
     AssignmentRowMinimum& raw_minimum, const double* column_potentials,
     AssignmentRowMinimum* reduced_minimum) {
-    const double* x = target[0].data();
-    const double* y = target[1].data();
-    const double* z = target[2].data();
+    const float* x = target[0].data();
+    const float* y = target[1].data();
+    const float* z = target[2].data();
     const std::size_t count = target[0].size();
     const __m256d moved_x = _mm256_set1_pd(moved[0]);
     const __m256d moved_y = _mm256_set1_pd(moved[1]);
@@ -186,11 +171,14 @@ bool evaluate_assignment_cost_row_avx2(
     std::size_t col = 0;
     for (; col + 4 <= count; col += 4) {
         const __m256d dx =
-            _mm256_sub_pd(moved_x, _mm256_loadu_pd(x + col));
+            _mm256_sub_pd(
+                moved_x, _mm256_cvtps_pd(_mm_loadu_ps(x + col)));
         const __m256d dy =
-            _mm256_sub_pd(moved_y, _mm256_loadu_pd(y + col));
+            _mm256_sub_pd(
+                moved_y, _mm256_cvtps_pd(_mm_loadu_ps(y + col)));
         const __m256d dz =
-            _mm256_sub_pd(moved_z, _mm256_loadu_pd(z + col));
+            _mm256_sub_pd(
+                moved_z, _mm256_cvtps_pd(_mm_loadu_ps(z + col)));
         const __m256d squared = _mm256_add_pd(
             _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
             _mm256_mul_pd(dz, dz));
@@ -274,9 +262,9 @@ bool evaluate_assignment_cost_row_avx512(
     const Vec3& moved, const Axes& target, Loss loss, double* costs,
     AssignmentRowMinimum& raw_minimum, const double* column_potentials,
     AssignmentRowMinimum* reduced_minimum) {
-    const double* x = target[0].data();
-    const double* y = target[1].data();
-    const double* z = target[2].data();
+    const float* x = target[0].data();
+    const float* y = target[1].data();
+    const float* z = target[2].data();
     const std::size_t count = target[0].size();
     const __m512d moved_x = _mm512_set1_pd(moved[0]);
     const __m512d moved_y = _mm512_set1_pd(moved[1]);
@@ -297,11 +285,14 @@ bool evaluate_assignment_cost_row_avx512(
     std::size_t col = 0;
     for (; col + 8 <= count; col += 8) {
         const __m512d dx =
-            _mm512_sub_pd(moved_x, _mm512_loadu_pd(x + col));
+            _mm512_sub_pd(
+                moved_x, _mm512_cvtps_pd(_mm256_loadu_ps(x + col)));
         const __m512d dy =
-            _mm512_sub_pd(moved_y, _mm512_loadu_pd(y + col));
+            _mm512_sub_pd(
+                moved_y, _mm512_cvtps_pd(_mm256_loadu_ps(y + col)));
         const __m512d dz =
-            _mm512_sub_pd(moved_z, _mm512_loadu_pd(z + col));
+            _mm512_sub_pd(
+                moved_z, _mm512_cvtps_pd(_mm256_loadu_ps(z + col)));
         const __m512d squared = _mm512_add_pd(
             _mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)),
             _mm512_mul_pd(dz, dz));
@@ -513,7 +504,7 @@ bool update_assignment_rows_avx512(
 // Preserve both distance expressions while building the LSAP row and updating
 // each target's backward neighbors in ascending source order.
 template <bool seeded, bool cached>
-bool evaluate_search_heap_row(const Vec3& source, const Vec3& moved, const Axes& target,
+bool evaluate_alignment_heap_row(const Point3& source, const Vec3& moved, const Axes& target,
                                const Axes& inverse_target, std::size_t row, double* costs,
                                std::size_t* nearest, double* first, double* second,
                                std::size_t start_col, const double* columns,
@@ -558,15 +549,16 @@ bool evaluate_search_heap_row(const Vec3& source, const Vec3& moved, const Axes&
 #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__ELF__) && !defined(__ILP32__)
 template <bool reverse>
 __attribute__((target("avx2")))
-__m256d distance_delta4(double point, const double* sites) {
+__m256d distance_delta4(double point, const float* sites) {
     const __m256d point_values = _mm256_set1_pd(point);
-    const __m256d site_values = _mm256_loadu_pd(sites);
+    const __m256d site_values = _mm256_cvtps_pd(_mm_loadu_ps(sites));
     return reverse ? _mm256_sub_pd(site_values, point_values) : _mm256_sub_pd(point_values, site_values);
 }
 
-template <bool reverse>
+template <bool reverse, typename Point>
 __attribute__((target("avx2")))
-__m256d squared_distance4(const Vec3& point, const Axes& sites, std::size_t col) {
+__m256d squared_distance4(
+    const Point& point, const Axes& sites, std::size_t col) {
     const __m256d dx = distance_delta4<reverse>(point[0], sites[0].data() + col);
     const __m256d dy = distance_delta4<reverse>(point[1], sites[1].data() + col);
     const __m256d dz = distance_delta4<reverse>(point[2], sites[2].data() + col);
@@ -576,7 +568,7 @@ __m256d squared_distance4(const Vec3& point, const Axes& sites, std::size_t col)
 
 template <bool seeded, bool cached>
 __attribute__((target("avx2")))
-bool evaluate_search_heap_row_avx2(const Vec3& source, const Vec3& moved, const Axes& target,
+bool evaluate_alignment_heap_row_avx2(const Point3& source, const Vec3& moved, const Axes& target,
                                     const Axes& inverse_target, std::size_t row, double* costs,
                                     std::size_t* nearest, double* first, double* second,
                                     std::size_t start_col, const double* columns,
@@ -629,59 +621,13 @@ bool evaluate_search_heap_row_avx2(const Vec3& source, const Vec3& moved, const 
             }
         }
     }
-    const bool valid_tail = evaluate_search_heap_row<seeded, cached>(
+    const bool valid_tail = evaluate_alignment_heap_row<seeded, cached>(
         source, moved, target, inverse_target, row, costs, nearest, first, second, col, columns, minimum);
     return valid_tail && _mm256_movemask_pd(valid) == 15;
 }
 #endif
 
-template <bool scaled>
-#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__ELF__)
-__attribute__((target_clones("avx2", "default")))
-#endif
-void add_fit_row(FitMoments& moments, const Vec3& source, const Vec3& moved,
-                 const Axes& target, Loss loss, const double* plan,
-                 const ScaledPlanRow* kernel, const double* costs, double& entropy) {
-    const double* x = target[0].data();
-    const double* y = target[1].data();
-    const double* z = target[2].data();
-    const std::size_t count = target[0].size();
-    const bool rmsd = loss.is_rmsd();
-    double row_mass = 0;
-    double x_sum = 0;
-    double y_sum = 0;
-    double z_sum = 0;
-    double row_entropy = 0;
-#pragma omp simd reduction(+:row_mass,x_sum,y_sum,z_sum,row_entropy)
-    for (std::size_t col = 0; col < count; ++col) {
-        double mass;
-        if constexpr (scaled) {
-            mass = kernel->mass(col);
-            const double shifted = (kernel->column_reference[col] - costs[col]) - kernel->row_max;
-            const double log_mass = shifted + kernel->row_entropy + kernel->column_entropy[col];
-            row_entropy += mass == 0 ? 0 : mass * (log_mass - kernel->epsilon);
-        } else {
-            mass = plan[col];
-        }
-        const double dx = moved[0] - x[col];
-        const double dy = moved[1] - y[col];
-        const double dz = moved[2] - z[col];
-        const double weight = rmsd ? mass : mass * loss.weight(dx * dx + dy * dy + dz * dz);
-        row_mass += weight;
-        x_sum += weight * x[col];
-        y_sum += weight * y[col];
-        z_sum += weight * z[col];
-    }
-    moments.add_row(source, {x_sum, y_sum, z_sum}, row_mass);
-    if constexpr (scaled) {
-        entropy += row_entropy;
-    }
-}
-
 }  // namespace
-
-PairGrid::PairGrid(MatchWorkspace& workspace, std::size_t count)
-    : PairGrid(workspace, count, count) {}
 
 PairGrid::PairGrid(
     MatchWorkspace& workspace, std::size_t rows, std::size_t columns)
@@ -711,27 +657,6 @@ void PairGrid::remember(const RigidTransform& pose, Loss loss) {
     cached_transform = pose;
     cached_loss = loss;
     raw_row_minima_valid = false;
-}
-
-bool PairGrid::update(const Cloud& source, const Axes& target, const RigidTransform& pose, Loss loss) {
-    if (cached_loss == loss && cached_transform &&
-        cached_transform->rotation == pose.rotation && cached_transform->translation == pose.translation) {
-        return true;
-    }
-    cached_transform.reset();
-    if (source.size() != row_count || target[0].size() != column_count) {
-        return false;
-    }
-    for (std::size_t row = 0; row < row_count; ++row) {
-        transformed[row] = transform(pose, source[row]);
-        if (!evaluate_costs(
-                transformed[row], target, loss,
-                costs.data() + row * column_count)) {
-            return false;
-        }
-    }
-    remember(pose, loss);
-    return true;
 }
 
 AssignmentGridUpdate PairGrid::update_assignment(
@@ -776,10 +701,9 @@ AssignmentGridUpdate PairGrid::update_assignment(
     return {true, true};
 }
 
-bool evaluate_costs(const Vec3& moved, const Axes& target, Loss loss, double* costs) {
-    double unused = 0;
-    return evaluate_cost_row<CostEvaluation::costs_only>(
-        moved, target, loss, costs, unused);
+bool evaluate_rmsd_costs(
+    const Vec3& moved, const Axes& target, double* costs) {
+    return evaluate_rmsd_cost_row(moved, target, costs);
 }
 
 bool evaluate_assignment_costs(
@@ -861,38 +785,8 @@ bool evaluate_assignment_costs(
     return false;
 }
 
-bool evaluate_costs_with_log_plan(
-    const Vec3& moved, const Axes& target, Loss loss, double* costs,
-    double& objective, const double* plan) {
-    return evaluate_cost_row<CostEvaluation::log_plan>(
-        moved, target, loss, costs, objective, plan);
-}
-
-bool evaluate_costs_with_scaled_plan(
-    const Vec3& moved, const Axes& target, Loss loss, double* costs,
-    double& objective, const ScaledPlanRow& plan) {
-    return evaluate_cost_row<CostEvaluation::scaled_plan>(
-        moved, target, loss, costs, objective, nullptr, &plan);
-}
-
-void add_fit_row_from_log_plan(
-    FitMoments& moments, const Vec3& source, const Vec3& moved,
-    const Axes& target, Loss loss, const double* plan) {
-    double unused = 0;
-    add_fit_row<false>(moments, source, moved, target, loss, plan,
-                       nullptr, nullptr, unused);
-}
-
-void add_fit_row_from_scaled_plan(
-    FitMoments& moments, const Vec3& source, const Vec3& moved,
-    const Axes& target, Loss loss, const ScaledPlanRow& plan,
-    const double* costs, double& entropy) {
-    add_fit_row<true>(moments, source, moved, target, loss, nullptr,
-                      &plan, costs, entropy);
-}
-
-bool evaluate_search_assignment_row(
-    const Vec3& source, const Vec3& moved, const Axes& target,
+bool evaluate_alignment_assignment_row(
+    const Point3& source, const Vec3& moved, const Axes& target,
     const Axes& inverse_target, std::size_t row, double* costs,
     std::size_t* nearest, double* first, double* second,
     const double* columns, AssignmentRowMinimum& minimum,
@@ -901,48 +795,49 @@ bool evaluate_search_assignment_row(
     if (target[0].size() >= 4 && __builtin_cpu_supports("avx2")) {
         if (seeded) {
             return cached
-                ? evaluate_search_heap_row_avx2<true, true>(
+                ? evaluate_alignment_heap_row_avx2<true, true>(
                     source, moved, target, inverse_target, row, costs, nearest,
                     first, second, 0, columns, minimum)
-                : evaluate_search_heap_row_avx2<true, false>(
+                : evaluate_alignment_heap_row_avx2<true, false>(
                     source, moved, target, inverse_target, row, costs, nearest,
                     first, second, 0, columns, minimum);
         }
         return cached
-            ? evaluate_search_heap_row_avx2<false, true>(
+            ? evaluate_alignment_heap_row_avx2<false, true>(
                 source, moved, target, inverse_target, row, costs, nearest,
                 first, second, 0, columns, minimum)
-            : evaluate_search_heap_row_avx2<false, false>(
+            : evaluate_alignment_heap_row_avx2<false, false>(
                 source, moved, target, inverse_target, row, costs, nearest,
                 first, second, 0, columns, minimum);
     }
 #endif
     if (seeded) {
         return cached
-            ? evaluate_search_heap_row<true, true>(
+            ? evaluate_alignment_heap_row<true, true>(
                 source, moved, target, inverse_target, row, costs, nearest,
                 first, second, 0, columns, minimum)
-            : evaluate_search_heap_row<true, false>(
+            : evaluate_alignment_heap_row<true, false>(
                 source, moved, target, inverse_target, row, costs, nearest,
                 first, second, 0, columns, minimum);
     }
     return cached
-        ? evaluate_search_heap_row<false, true>(
+        ? evaluate_alignment_heap_row<false, true>(
             source, moved, target, inverse_target, row, costs, nearest,
             first, second, 0, columns, minimum)
-        : evaluate_search_heap_row<false, false>(
+        : evaluate_alignment_heap_row<false, false>(
             source, moved, target, inverse_target, row, costs, nearest,
             first, second, 0, columns, minimum);
 }
 
 PreparedCloud center(
-    const double* data, std::size_t count,
+    const float* data, std::size_t count,
     bool build_axes) {
     PreparedCloud cloud;
     cloud.points.resize(count);
     std::array<long double, 3> sums{};
     for (std::size_t index = 0; index < count; ++index) {
-        Vec3 point{data[index * 3], data[index * 3 + 1], data[index * 3 + 2]};
+        Point3 point{
+            data[index * 3], data[index * 3 + 1], data[index * 3 + 2]};
         if (!is_finite(point)) {
             throw std::invalid_argument("alignment coordinates must be finite");
         }
@@ -960,9 +855,16 @@ PreparedCloud center(
         }
     }
     for (std::size_t index = 0; index < count; ++index) {
-        Vec3& point = cloud.points[index];
+        Point3& point = cloud.points[index];
         for (std::size_t axis = 0; axis < 3; ++axis) {
-            point[axis] -= cloud.mean[axis];
+            const double centered =
+                static_cast<double>(point[axis]) - cloud.mean[axis];
+            if (!std::isfinite(centered) ||
+                std::abs(centered) > std::numeric_limits<float>::max()) {
+                throw std::overflow_error(
+                    "alignment centered coordinates are out of float32 range");
+            }
+            point[axis] = static_cast<float>(centered);
             if (build_axes) {
                 cloud.axes[axis][index] = point[axis];
             }
@@ -977,7 +879,7 @@ PreparedCloud center(
 void prepare_axes(PreparedCloud& cloud) {
     for (std::size_t axis = 0; axis < cloud.axes.size(); ++axis) {
         cloud.axes[axis].reserve(cloud.points.size());
-        for (const Vec3& point : cloud.points) {
+        for (const Point3& point : cloud.points) {
             cloud.axes[axis].push_back(point[axis]);
         }
     }
@@ -990,7 +892,7 @@ void prepare_pca_axes(PreparedCloud& cloud) {
     }
     Mat3 covariance{};
     const double mass = 1.0 / static_cast<double>(cloud.points.size());
-    for (const Vec3& point : cloud.points) {
+    for (const Point3& point : cloud.points) {
         for (std::size_t row = 0; row < 3; ++row) {
             const double weighted = mass * point[row];
             for (std::size_t col = 0; col < 3; ++col) {
@@ -1019,16 +921,14 @@ void restore_translation(RigidTransform& pose, const Vec3& source_mean, const Ve
     }
 }
 
-double checked_squared_distance(const Vec3& left, const Vec3& right) {
+template <typename LeftPoint, typename RightPoint>
+double checked_squared_distance(
+    const LeftPoint& left, const RightPoint& right) {
     const double squared = squared_distance(left, right);
     if (!std::isfinite(squared)) {
         throw std::overflow_error("alignment squared distance is out of range");
     }
     return squared;
-}
-
-double distance(const Vec3& left, const Vec3& right) {
-    return std::sqrt(checked_squared_distance(left, right));
 }
 
 struct ProfileQuantile {
@@ -1047,7 +947,9 @@ ProfileQuantile profile_quantile_index(std::size_t q, std::size_t quantiles, std
 #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__ELF__)
 __attribute__((target_clones("avx2", "default")))
 #endif
-bool profile_distances(const Vec3& point, const Axes& axes, std::span<double> distances) {
+bool profile_distances(
+    const Point3& point, const Axes& axes,
+    std::span<double> distances) {
     const auto* x = axes[0].data();
     const auto* y = axes[1].data();
     const auto* z = axes[2].data();
@@ -1064,12 +966,17 @@ bool profile_distances(const Vec3& point, const Axes& axes, std::span<double> di
     return invalid == 0;
 }
 
-std::vector<double> profiles(const PreparedCloud& cloud, std::size_t quantiles) {
+std::vector<float> distance_profiles(
+    const PreparedCloud& cloud, std::size_t quantiles) {
     const auto count = cloud.points.size();
-    if (quantiles > std::vector<double>().max_size() / count) {
+    if (count < 2 || quantiles == 0) {
+        throw std::invalid_argument(
+            "distance profiles require at least two points and one quantile");
+    }
+    if (quantiles > std::vector<float>().max_size() / count) {
         throw std::length_error("alignment distance profiles are too large");
     }
-    std::vector<double> result(count * quantiles);
+    std::vector<float> result(count * quantiles);
     std::array<ProfileQuantile, 8> default_indices;
     const bool default_quantiles = quantiles == default_indices.size();
     if (default_quantiles) {
@@ -1091,8 +998,14 @@ std::vector<double> profiles(const PreparedCloud& cloud, std::size_t quantiles) 
             // Squared distances have the same ranks. Interpolate only after taking roots.
             for (std::size_t q = 0; q < default_indices.size(); ++q) {
                 const auto [left, right, alpha] = default_indices[q];
-                result[q * count + row] = std::lerp(
-                    std::sqrt(distances[left]), std::sqrt(distances[right]), alpha);
+                const double value = std::lerp(
+                    std::sqrt(distances[left]),
+                    std::sqrt(distances[right]), alpha);
+                if (value > std::numeric_limits<float>::max()) {
+                    throw std::overflow_error(
+                        "alignment distance profile is out of float32 range");
+                }
+                result[q * count + row] = static_cast<float>(value);
             }
         } else {
             // Reuse roots when a custom schedule references many of the same ranks.
@@ -1101,7 +1014,13 @@ std::vector<double> profiles(const PreparedCloud& cloud, std::size_t quantiles) 
             }
             for (std::size_t q = 0; q < quantiles; ++q) {
                 const auto [left, right, alpha] = profile_quantile_index(q, quantiles, count - 2);
-                result[q * count + row] = std::lerp(distances[left], distances[right], alpha);
+                const double value =
+                    std::lerp(distances[left], distances[right], alpha);
+                if (value > std::numeric_limits<float>::max()) {
+                    throw std::overflow_error(
+                        "alignment distance profile is out of float32 range");
+                }
+                result[q * count + row] = static_cast<float>(value);
             }
         }
     }
@@ -1113,7 +1032,7 @@ template <std::size_t fixed_quantiles = 0>
 __attribute__((target_clones("avx2", "default")))
 #endif
 bool profile_cost_row(
-    const double* source, const double* target, std::size_t row,
+    const float* source, const float* target, std::size_t row,
     std::size_t source_count, std::size_t target_count,
     std::size_t quantiles, double* costs) {
     const std::size_t features = fixed_quantiles == 0 ? quantiles : fixed_quantiles;
@@ -1136,185 +1055,45 @@ bool profile_cost_row(
 std::vector<std::size_t> profile_assignment(
     const PreparedCloud& source, const PreparedCloud& target, std::size_t quantiles,
     CostBuffer& costs, LinearAssignment& assignment,
-    std::int64_t* cost_ns = nullptr, std::int64_t* solve_ns = nullptr,
     std::size_t matched_count = 0) {
-    const auto cost_start = std::chrono::steady_clock::now();
     const std::size_t source_count = source.points.size();
     const std::size_t target_count = target.points.size();
     const auto evaluate_row = quantiles == 8 ? profile_cost_row<8> : profile_cost_row<>;
     for (std::size_t row = 0; row < source_count; ++row) {
-        if (!evaluate_row(source.profiles.data(), target.profiles.data(), row,
-                          source_count, target_count, quantiles,
-                          costs.data() + row * target_count)) {
+        if (!evaluate_row(
+                source.distance_profiles.data(),
+                target.distance_profiles.data(), row,
+                source_count, target_count, quantiles,
+                costs.data() + row * target_count)) {
             throw std::overflow_error("alignment distance profile cost is out of range");
         }
     }
-    if (cost_ns) {
-        *cost_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - cost_start).count();
-    }
-    const auto solve_start = std::chrono::steady_clock::now();
     const std::size_t cardinality = matched_count == 0
         ? source_count : matched_count;
-    auto result = assignment.solve(
+    return assignment.solve(
         costs, source_count, target_count, cardinality);
-    if (solve_ns) {
-        *solve_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - solve_start).count();
-    }
-    return result;
 }
 
-std::vector<double> distance_matrix(const Cloud& cloud) {
-    const std::size_t count = cloud.size();
-    std::vector<double> result(count * count);
-    for (std::size_t row = 0; row < count; ++row) {
-        for (std::size_t col = 0; col < row; ++col) {
-            const double value = distance(cloud[row], cloud[col]);
-            result[row * count + col] = result[col * count + row] = value;
-        }
-    }
-    return result;
-}
-
-void multiply(const std::vector<double>& left, const std::vector<double>& right,
-              std::size_t count, std::vector<double>& output) {
-    std::fill(output.begin(), output.end(), 0);
-    for (std::size_t row = 0; row < count; ++row) {
-        double* result = output.data() + row * count;
-        for (std::size_t inner = 0; inner < count; ++inner) {
-            const double value = left[row * count + inner];
-            const double* right_row = right.data() + inner * count;
-            for (std::size_t col = 0; col < count; ++col) {
-                result[col] += value * right_row[col];
-            }
-        }
-    }
-}
-
-FitMoments gw_moments(const Cloud& source, const Cloud& target,
-                      const std::vector<std::size_t>& seed, int iterations,
-                      CostBuffer& costs, LinearAssignment& solver) {
-    const std::size_t count = source.size();
-    const std::size_t size = count * count;
-    const double mass = 1.0 / static_cast<double>(count);
-    auto source_distances = distance_matrix(source);
-    auto target_distances = distance_matrix(target);
-    const double scale = std::max(
-        *std::max_element(source_distances.begin(), source_distances.end()),
-        *std::max_element(target_distances.begin(), target_distances.end()));
-    if (scale > 0) {
-        for (double& value : source_distances) {
-            value /= scale;
-        }
-        for (double& value : target_distances) {
-            value /= scale;
-        }
-    }
-    std::vector<double> plan(size);
-    std::vector<double> product(size);
-    std::vector<double> contraction(size);
-    std::vector<double> direction(size);
-    for (std::size_t row = 0; row < count; ++row) {
-        plan[row * count + seed[row]] = mass;
-    }
-
-    for (int iteration = 0; iteration < iterations; ++iteration) {
-        // The intra-cloud distances are symmetric, so right multiplication uses D_Y directly.
-        multiply(source_distances, plan, count, product);
-        multiply(product, target_distances, count, contraction);
-        for (std::size_t index = 0; index < size; ++index) {
-            costs[index] = -contraction[index];
-            direction[index] = -plan[index];
-        }
-        const auto assignment = solver.solve(costs, count);
-        for (std::size_t row = 0; row < count; ++row) {
-            direction[row * count + assignment[row]] += mass;
-        }
-        double linear = 0;
-        for (std::size_t index = 0; index < size; ++index) {
-            linear -= 4 * direction[index] * contraction[index];
-        }
-        multiply(source_distances, direction, count, product);
-        multiply(product, target_distances, count, contraction);
-        double quadratic = 0;
-        for (std::size_t index = 0; index < size; ++index) {
-            quadratic -= 2 * direction[index] * contraction[index];
-        }
-        double step = linear + quadratic < 0 ? 1 : 0;
-        if (quadratic > 0) {
-            const double stationary = std::clamp(-0.5 * (linear / quadratic), 0.0, 1.0);
-            if (stationary * (linear + stationary * quadratic) < step * (linear + step * quadratic)) {
-                step = stationary;
-            }
-        }
-        if (step == 0) {
-            break;
-        }
-        for (std::size_t index = 0; index < size; ++index) {
-            plan[index] += step * direction[index];
-        }
-    }
-
-    FitMoments moments;
-    for (std::size_t row = 0; row < count; ++row) {
-        for (std::size_t col = 0; col < count; ++col) {
-            moments.add(source[row], target[col], plan[row * count + col]);
-        }
-    }
-    return moments;
-}
-
-FitMoments fixed_assignment_moments(
-    const Cloud& source, const Cloud& target,
-    const std::vector<std::size_t>& assignment, const RigidTransform& pose, Loss loss) {
-    const double mass = 1.0 / static_cast<double>(
-        assignment_cardinality(assignment));
-    FitMoments moments;
-    for (std::size_t row = 0; row < source.size(); ++row) {
-        if (assignment[row] == unmatched_index) {
-            continue;
-        }
-        const Vec3& matched = target[assignment[row]];
-        const double weight = loss.is_rmsd() ? 1
-            : loss.weight(squared_distance(transform(pose, source[row]), matched));
-        moments.add(source[row], matched, mass * weight);
-    }
-    return moments;
-}
-
-RigidTransform initial_transform(const PreparedCloud& source, const PreparedCloud& target,
-                  const Initialization& initialization,
-                  MatchWorkspace& workspace, std::int64_t* profile_cost_ns,
-                  std::int64_t* profile_solve_ns,
-                  std::int64_t* profile_fit_ns,
-                  std::size_t matched_count) {
+RigidTransform distance_profile_seed(
+    const PreparedCloud& source, const PreparedCloud& target,
+    MatchWorkspace& workspace, std::size_t matched_count) {
     const RigidTransform identity;
-    const auto seed = profile_assignment(source, target, initialization.profile_quantiles,
-                                         workspace.costs, workspace.assignment,
-                                         profile_cost_ns, profile_solve_ns,
-                                         matched_count);
-    const auto fit_start = std::chrono::steady_clock::now();
-    const auto profile_fit = fixed_assignment_moments(
-        source.points, target.points, seed, identity, Loss::rmsd())
-        .fit(identity.rotation);
-    if (profile_fit_ns) {
-        *profile_fit_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - fit_start).count();
-    }
-    if (!profile_fit) {
-        throw std::overflow_error("alignment initial pose is out of range");
-    }
-    if (initialization.method == InitializationMethod::gw && initialization.gw_iterations > 0) {
-        if (source.points.size() != target.points.size()) {
-            throw std::invalid_argument(
-                "GW initialization requires equal point counts");
+    const auto seed = profile_assignment(
+        source, target, distance_profile_quantile_count,
+        workspace.costs, workspace.assignment, matched_count);
+    const double mass = 1.0 / static_cast<double>(
+        assignment_cardinality(seed));
+    FitMoments moments;
+    for (std::size_t row = 0; row < source.points.size(); ++row) {
+        if (seed[row] != unmatched_index) {
+            moments.add(
+                source.points[row], target.points[seed[row]], mass);
         }
-        const auto fit = gw_moments(
-            source.points, target.points, seed, initialization.gw_iterations,
-                                    workspace.costs, workspace.assignment)
-            .fit(profile_fit->rotation);
-        return fit.value_or(*profile_fit);
+    }
+    const auto profile_fit = moments.fit(identity.rotation);
+    if (!profile_fit) {
+        throw std::overflow_error(
+            "alignment distance-profile seed pose is out of range");
     }
     return *profile_fit;
 }

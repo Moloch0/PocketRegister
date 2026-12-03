@@ -6,6 +6,6 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(_core, module) {
     module.doc() = "PocketRegister native point-set registration core";
-    module.attr("NATIVE_API_VERSION") = 1;
+    module.attr("NATIVE_API_VERSION") = 5;
     pocketregister_native::bind(module);
 }
